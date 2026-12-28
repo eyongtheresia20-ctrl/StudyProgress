@@ -1,4 +1,4 @@
-import 'cloud_extras.dart';
+import 'api_service.dart';
 import 'dart:convert';
 import 'dart:io';
 
@@ -38,9 +38,10 @@ void studyBackgroundDispatcher() {
   Workmanager().executeTask((taskName, inputData) async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      final userId = prefs.getInt(kPrefStudentId) ?? 1;
-      {
-        final data = await CloudExtras().backgroundDigestForUserId(userId);
+      final baseUrl = prefs.getString(kPrefApiBaseUrl) ?? 'https://kivora-api.onrender.com';
+      final token = prefs.getString('auth_token');
+      if (token != null && token.isNotEmpty) {
+        final data = await ApiService(baseUrl, token: token).getBackgroundDigest();
         final isSunday = data['is_sunday'] as bool? ?? false;
         final title = isSunday
             ? (data['sunday_title'] as String? ?? 'Kivora Weekly Briefing')

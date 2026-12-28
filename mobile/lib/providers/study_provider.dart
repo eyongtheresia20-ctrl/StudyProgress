@@ -8,57 +8,21 @@ import '../services/api_service.dart';
 import '../services/background_service.dart';
 
 class StudyProvider extends ChangeNotifier {
-  static const String activePublicTunnel =
-      'https://maintaining-ruled-integration-drinking.trycloudflare.com';
+  static const String activePublicTunnel = 'https://kivora-api.onrender.com';
 
-  static String defaultBaseUrl() {
-    if (kIsWeb ||
-        defaultTargetPlatform == TargetPlatform.windows ||
-        defaultTargetPlatform == TargetPlatform.linux ||
-        defaultTargetPlatform == TargetPlatform.macOS) {
-      return 'http://127.0.0.1:8000';
-    }
-    return activePublicTunnel;
-  }
+  static String defaultBaseUrl() => activePublicTunnel;
 
   static Future<String> _detectBestHost([String? preferredHost]) async {
-    final list = <String>[];
-    if (preferredHost != null && preferredHost.trim().isNotEmpty) {
-      list.add(preferredHost.trim());
+    final p = (preferredHost ?? '').trim();
+    if (p.isNotEmpty &&
+        !p.contains('127.0.0.1') &&
+        !p.contains('localhost') &&
+        !p.contains('192.168.') &&
+        !p.contains('10.0.2.2') &&
+        !p.contains('trycloudflare.com')) {
+      return p;
     }
-    list.addAll([
-      'http://127.0.0.1:8000',
-      activePublicTunnel,
-      'http://192.168.10.233:8000',
-      'http://192.168.1.164:8000',
-      'http://10.0.2.2:8000',
-    ]);
-
-    // Cloud-only: no slow probing of local hosts
-    if (ApiService.cloudOnly) return preferredHost ?? activePublicTunnel;
-    final candidates = list.toSet().toList();
-
-    try {
-      final futures = candidates.map((host) async {
-        try {
-          final res = await http.get(
-            Uri.parse('$host/health'),
-            headers: {'Bypass-Tunnel-Reminder': 'true'},
-          ).timeout(const Duration(milliseconds: 2500));
-          if (res.statusCode == 200) {
-            return host;
-          }
-        } catch (_) {}
-        return null;
-      });
-
-      final results = await Future.wait(futures);
-      for (final r in results) {
-        if (r != null) return r;
-      }
-    } catch (_) {}
-
-    return preferredHost ?? activePublicTunnel;
+    return activePublicTunnel;
   }
 
   String _apiBaseUrl = defaultBaseUrl();
@@ -95,16 +59,8 @@ class StudyProvider extends ChangeNotifier {
     final minSplashDelay = Future<void>.delayed(const Duration(milliseconds: 250));
 
     final prefs = await SharedPreferences.getInstance();
-    final isDesktopOrWeb = kIsWeb ||
-        defaultTargetPlatform == TargetPlatform.windows ||
-        defaultTargetPlatform == TargetPlatform.linux ||
-        defaultTargetPlatform == TargetPlatform.macOS;
     final savedBase = prefs.getString(kPrefApiBaseUrl);
-    if (isDesktopOrWeb) {
-      _apiBaseUrl = 'http://127.0.0.1:8000';
-    } else {
-      _apiBaseUrl = await _detectBestHost(savedBase);
-    }
+    _apiBaseUrl = await _detectBestHost(savedBase);
     _token = prefs.getString('auth_token');
     _languageCode = prefs.getString('app_language') ?? 'en';
     await prefs.setString(kPrefApiBaseUrl, _apiBaseUrl);

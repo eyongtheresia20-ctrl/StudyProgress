@@ -9,7 +9,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../l10n/app_strings.dart';
 import '../providers/study_provider.dart';
-import '../services/supabase_cloud_service.dart';
+import '../services/text_normalizers.dart';
 
 /// Displays smart notifications (daily subject reminders, weekly roadmaps,
 /// revision recommendations, and streak alerts) with deep-linking to AI Tutor.

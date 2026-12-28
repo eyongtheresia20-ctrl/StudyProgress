@@ -21,7 +21,7 @@ import '../services/kivora_reinforcements.dart';
 import '../services/link_opener.dart';
 
 import '../services/voice_recorder.dart';
-import '../services/supabase_cloud_service.dart' hide cleanMathNotation;
+import '../services/text_normalizers.dart' hide cleanMathNotation;
 
 import '../widgets/teacher_notes_view.dart';
 

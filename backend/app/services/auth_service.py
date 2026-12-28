@@ -4,13 +4,12 @@ import hmac
 import json
 import os
 import time
-from typing import Optional
+from typing import Any, Optional
 
 from fastapi import Depends, Header, HTTPException
-from pymysql.connections import Connection
 
 from app.config import get_settings
-from app.database import get_db
+from app.database import clean_doc, get_db
 
 
 def hash_password(password: str) -> str:
@@ -23,7 +22,9 @@ def hash_password(password: str) -> str:
 def verify_password(password: str, stored_hash: str) -> bool:
     """Verify a plaintext password against a stored PBKDF2 hash."""
     try:
-        salt_b64, digest_b64 = stored_hash.split("$", 1)
+        if "$" not in str(stored_hash):
+            return False
+        salt_b64, digest_b64 = str(stored_hash).split("$", 1)
         salt = base64.b64decode(salt_b64)
         expected = base64.b64decode(digest_b64)
         actual = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 120_000)
@@ -36,7 +37,7 @@ def create_access_token(user_id: int, role: str) -> str:
     """Create a signed HMAC-SHA256 bearer token."""
     settings = get_settings()
     payload = {
-        "sub": user_id,
+        "sub": int(user_id),
         "role": role,
         "exp": int(time.time()) + settings.token_ttl_hours * 3600,
     }
@@ -75,23 +76,19 @@ def decode_access_token(token: str) -> dict:
 
 def get_current_user(
     authorization: Optional[str] = Header(default=None),
-    db: Connection = Depends(get_db),
+    db: Any = Depends(get_db),
 ) -> dict:
-    """FastAPI dependency returning the authenticated user row."""
+    """FastAPI dependency returning the authenticated user document from MongoDB."""
     if not authorization or not authorization.lower().startswith("bearer "):
         raise HTTPException(status_code=401, detail="Missing bearer token")
     token = authorization.split(" ", 1)[1].strip()
     payload = decode_access_token(token)
     user_id = int(payload["sub"])
 
-    with db.cursor() as cursor:
-        cursor.execute(
-            "SELECT id, full_name, email, role, is_active, created_at FROM users WHERE id = %s",
-            (user_id,),
-        )
-        user = cursor.fetchone()
-    if not user or not user["is_active"]:
+    user = clean_doc(db["users"].find_one({"id": user_id}))
+    if not user or not bool(user.get("is_active", True)):
         raise HTTPException(status_code=401, detail="User account not active")
+    user["id"] = int(user["id"])
     return user
 
 
@@ -100,4 +97,3 @@ def require_admin(current_user: dict = Depends(get_current_user)) -> dict:
     if current_user.get("role") != "admin":
         raise HTTPException(status_code=403, detail="Administrator access required")
     return current_user
-

@@ -5,11 +5,9 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     """Application settings loaded from environment variables or .env."""
 
-    mysql_host: str = "127.0.0.1"
-    mysql_port: int = 3306
-    mysql_user: str = "root"
-    mysql_password: str = ""
-    mysql_database: str = "study_progress_db"
+    mongodb_uri: str = "mongodb://127.0.0.1:27017"
+    mongodb_db: str = "study_progress_db"
+    container_db: str = "kivora_container_store"
 
     gemini_api_key: str = ""
     gemini_model: str = "gemini-flash-lite-latest"

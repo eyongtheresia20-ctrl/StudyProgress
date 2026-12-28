@@ -65,6 +65,7 @@ class QuestionnaireSubmit(BaseModel):
     class_id: int
     age: Optional[int] = Field(default=None, ge=6, le=30)
     favourite_subject: Optional[str] = Field(default=None, max_length=100)
+    offered_subjects: list[str] = Field(default_factory=list)
     difficult_subjects: list[str] = Field(default_factory=list)
     difficulty_reason: Optional[str] = Field(default=None, max_length=160)
     hobbies: list[str] = Field(default_factory=list)
@@ -77,6 +78,11 @@ class QuestionnaireSubmit(BaseModel):
     daily_goal_minutes: int = Field(default=60, ge=15, le=480)
     reminder_hour: int = Field(default=18, ge=0, le=23)
     reminder_minute: int = Field(default=0, ge=0, le=59)
+    weekly_program_day: int = Field(default=7, ge=1, le=7)
+    weekly_program_hour: int = Field(default=18, ge=0, le=23)
+    weekly_program_minute: int = Field(default=0, ge=0, le=59)
+    daily_program_hour: int = Field(default=7, ge=0, le=23)
+    daily_program_minute: int = Field(default=0, ge=0, le=59)
 
 
 class StudentProfileOut(BaseModel):
@@ -88,6 +94,7 @@ class StudentProfileOut(BaseModel):
     age: Optional[int] = None
     questionnaire_completed: bool = False
     favourite_subject: Optional[str] = None
+    offered_subjects: list[str] = Field(default_factory=list)
     difficult_subjects: list[str] = Field(default_factory=list)
     difficulty_reason: Optional[str] = None
     hobbies: list[str] = Field(default_factory=list)
@@ -100,6 +107,22 @@ class StudentProfileOut(BaseModel):
     daily_goal_minutes: int = 60
     reminder_hour: int = 18
     reminder_minute: int = 0
+    weekly_program_day: int = 7
+    weekly_program_hour: int = 18
+    weekly_program_minute: int = 0
+    daily_program_hour: int = 7
+    daily_program_minute: int = 0
+
+
+class ProgressionUpdate(BaseModel):
+    class_id: Optional[int] = None
+    subject_name: Optional[str] = None
+    topic_title: Optional[str] = None
+    subtopics: Optional[str] = None
+    week_number: Optional[int] = Field(default=None, ge=1, le=52)
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
+    study_days: Optional[str] = None
 
 
 class ProgressionCreate(BaseModel):
@@ -208,6 +231,7 @@ class AiAskRequest(BaseModel):
     topic_title: Optional[str] = Field(default=None, max_length=200)
     question: str = Field(default="", max_length=4000)
     tutor_mode: TutorMode = "guided"
+    conversation_history: list[dict[str, str]] = Field(default_factory=list)
 
 
 class AiTopicActionRequest(BaseModel):

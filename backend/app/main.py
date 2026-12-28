@@ -27,9 +27,9 @@ origins = [o.strip() for o in settings.cors_origins.split(",") if o.strip()] or 
 use_wildcard = "*" in origins
 
 app = FastAPI(
-    title="StudyProgress Cameroon API",
-    description="FastAPI + MySQL (phpMyAdmin) + Gemini AI backend for Cameroon English & French Subsystems.",
-    version="2.0.0",
+    title="Kivora StudyProgress Cameroon API",
+    description="FastAPI + MongoDB + Curriculum Container + Gemini AI backend for Cameroon English & French Subsystems.",
+    version="3.0.0",
 )
 
 app.add_middleware(
