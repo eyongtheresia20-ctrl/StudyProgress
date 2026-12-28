@@ -157,14 +157,13 @@ def _fetch_mediawiki_sources(
                 "gsrsearch": query,
                 "gsrlimit": str(limit),
                 "prop": "extracts|info|pageimages",
-                "exintro": "1",
                 "explaintext": "1",
-                "exsentences": "7",
+                "exchars": "2400",
                 "inprop": "url",
                 "pithumbsize": "900",
                 "format": "json",
             },
-            timeout=1.0,
+            timeout=3.5,
             follow_redirects=True,
             headers=_API_HEADERS,
         )
@@ -193,7 +192,7 @@ def _fetch_mediawiki_sources(
                 "title": title[:140],
                 "source": source_label,
                 "url": url,
-                "snippet": extract[:950],
+                "snippet": extract[:2200],
             }
             if thumb.startswith("http"):
                 entry["image_url"] = thumb
@@ -218,7 +217,7 @@ def _fetch_ddg_instant(
                 "no_html": "1",
                 "skip_disambig": "1",
             },
-            timeout=1.0,
+            timeout=3.0,
             follow_redirects=True,
             headers=_API_HEADERS,
         )
@@ -264,7 +263,7 @@ def fetch_verified_topic_notes(
     wiki_query = primary if len(primary.split()) >= 2 else scoped_query
 
     results: list[dict[str, str]] = []
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    with ThreadPoolExecutor(max_workers=5) as pool:
         if is_fr:
             futures = [
                 pool.submit(
@@ -286,6 +285,16 @@ def fetch_verified_topic_notes(
                     keywords,
                     clean_subject,
                     3,
+                ),
+                pool.submit(
+                    _fetch_mediawiki_sources,
+                    "https://fr.wikiversity.org/w/api.php",
+                    "Wikiversité (Cours secondaires)",
+                    "fr.wikiversity.org",
+                    scoped_query,
+                    keywords,
+                    clean_subject,
+                    2,
                 ),
                 pool.submit(
                     _fetch_mediawiki_sources,
@@ -322,6 +331,16 @@ def fetch_verified_topic_notes(
                     keywords,
                     clean_subject,
                     3,
+                ),
+                pool.submit(
+                    _fetch_mediawiki_sources,
+                    "https://en.wikiversity.org/w/api.php",
+                    "Wikiversity (Secondary Course)",
+                    "en.wikiversity.org",
+                    scoped_query,
+                    keywords,
+                    clean_subject,
+                    2,
                 ),
                 pool.submit(
                     _fetch_mediawiki_sources,
@@ -367,7 +386,7 @@ def fetch_verified_topic_notes(
 
         for fut in futures:
             try:
-                results.extend(fut.result(timeout=0.6))
+                results.extend(fut.result(timeout=4.0))
             except Exception:
                 continue
 
@@ -459,6 +478,33 @@ def fetch_verified_topic_notes(
     result = ("\n".join(dossier_lines), deduped)
     _NOTES_CACHE[cache_key] = result
     return result
+
+
+def chunk_source_text(
+    text: str, max_chars: int = 650, overlap: int = 80
+) -> list[str]:
+    """Split an educational reference text into clean, overlapping RAG passages."""
+    clean = re.sub(r"\s+", " ", (text or "").strip())
+    if not clean:
+        return []
+    if len(clean) <= max_chars:
+        return [clean]
+    chunks: list[str] = []
+    start = 0
+    n = len(clean)
+    while start < n:
+        end = min(n, start + max_chars)
+        if end < n:
+            split_at = clean.rfind(". ", start + max_chars // 2, end)
+            if split_at != -1:
+                end = split_at + 1
+        piece = clean[start:end].strip()
+        if piece:
+            chunks.append(piece)
+        if end >= n:
+            break
+        start = max(end - overlap, start + 1)
+    return chunks
 
 
 def build_video_and_simulation_links(

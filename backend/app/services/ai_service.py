@@ -357,6 +357,10 @@ class GeminiStudyAssistant:
 
         conversation_history: Optional[list[dict[str, str]]] = None,
 
+        tutor_mode: str = "guided",
+
+        rag_context: str = "",
+
     ) -> tuple[str, str]:
 
         return self.ask_tutor_multimodal(
@@ -370,6 +374,10 @@ class GeminiStudyAssistant:
             attachments=None,
 
             conversation_history=conversation_history,
+
+            tutor_mode=tutor_mode,
+
+            rag_context=rag_context,
 
         )
 
@@ -389,7 +397,28 @@ class GeminiStudyAssistant:
 
         conversation_history: Optional[list[dict[str, str]]] = None,
 
+        tutor_mode: str = "guided",
+
+        rag_context: str = "",
+
     ) -> tuple[str, str]:
+
+        mode = "direct" if str(tutor_mode or "").strip().lower() == "direct" else "guided"
+        guided_rule = (
+            "- HINT-FIRST SOCRATIC RULE (GUIDED MODE): You are helping a secondary school student learn independently — do NOT just hand over the final homework answer to copy. "
+            "When the student asks you to solve an exercise/homework problem or uploads an exercise image WITHOUT showing their own attempt (and did not explicitly say 'show full solution' / 'montre la solution complète'): "
+            "1) Give **Hint 1 (Concept & Key Formula)** explaining which rule/formula applies, "
+            "2) Show only the **First Setup Step**, "
+            "3) Ask the student to try the next step (by typing or uploading a photo of their working). "
+            "If the student ALREADY wrote/uploaded their own attempt, inspect every line carefully, praise what is right, pinpoint the exact mistake and explain WHY, and guide them to fix it. "
+            "If the student explicitly asks for the full solution (or asks a general conceptual explanation question like 'What is photosynthesis?'), give a clear, complete step-by-step explanation.\n"
+            if mode == "guided"
+            else "- DIRECT EXPLANATION RULE: Provide a clear, complete step-by-step explanation and worked solution directly while explaining WHY each step works.\n"
+        )
+        citation_rule = (
+            "- VERIFIED CITATIONS & ANTI-HALLUCINATION RULE: When VERIFIED KNOWLEDGE BASE passages are provided in the prompt, ground your answer in them and cite them as [Source 1], [Source 2]. "
+            "NEVER invent a URL, textbook title, author, or page number that was not explicitly provided. If you are uncertain about a curriculum-specific fact, state honestly what is not confirmed.\n"
+        )
 
         system = (
 
@@ -401,15 +430,15 @@ class GeminiStudyAssistant:
 
             "- DIRECT FOCUS & RELEVANCE RULE: Answer ONLY and DIRECTLY what the student asks or uploads in the image. "
 
-            "NEVER lecture or make unsolicited commentary about the student's personal profile, academic series, or career goals (for example, NEVER say 'even though your main focus in Terminale STT is marketing...'). "
+            "NEVER lecture or make unsolicited commentary about the student's personal profile, academic series, or career goals (for example, NEVER say 'even though your main focus in Terminale STT is marketing...').\n"
 
-            "If an image or problem is provided, IMMEDIATELY solve and explain what is in that image directly and concisely.\n"
+            f"{guided_rule}"
+
+            f"{citation_rule}"
 
             "- 100% MATHEMATICAL & SCIENTIFIC ACCURACY RULE: When an image contains an exercise, formula, equation, or diagram, transcribe every equation, variable, number, sign (+/-), and coordinate with 100% exact precision. "
 
-            "Every step of mathematical working, substitution, and logic must be rigorous, checked, and 100% accurate. "
-
-            "Conclude with a clear, definitive statement of the answer.\n"
+            "Every step of mathematical working, substitution, and logic must be rigorous, checked, and 100% accurate.\n"
 
             "- NO FORCED SUBJECT: If no curriculum topic is specified (open chat / direct question mode), teach the subject naturally based solely on what the question or image asks.\n"
 
@@ -423,7 +452,7 @@ class GeminiStudyAssistant:
 
             "- NEVER use raw LaTeX (`$x^2$`, `$$...$$`, `\\frac`). Write all math in clean readable notation (`x²`, `x³`, `√`, `±`, `×`, `÷`, `≤`, `≥`, `≠`, `π`, `(a/b)`).\n"
 
-            "- For Mathematics or Science questions, ALWAYS state the **Key Formula:** first, explain what each letter/symbol means, explain WHY each step is done like a patient teacher teaching a child, and show every line of working.\n"
+            "- For Mathematics or Science questions, ALWAYS state the **Key Formula:** first, explain what each letter/symbol means, explain WHY each step is done like a patient teacher teaching a child.\n"
 
             "- Use `Teacher Tip:` and `Exam Watch-Out:` callout lines where helpful, plus relatable analogies from their hobbies/leisure.\n"
 
@@ -461,11 +490,15 @@ class GeminiStudyAssistant:
 
 
 
+        rag_block = f"{rag_context.strip()}\n\n" if (rag_context or "").strip() else ""
+
         prompt_text = (
 
             f"{self._student_context_str(student_context)}"
 
             f"{self._topic_context_str(topic_context)}\n"
+
+            f"{rag_block}"
 
             f"{history_str}"
 
@@ -593,6 +626,10 @@ class GeminiStudyAssistant:
 
         student_context: Optional[dict[str, Any]] = None,
 
+        rag_dossier: str = "",
+
+        rag_sources: Optional[list[dict[str, str]]] = None,
+
     ) -> tuple[
 
         str,
@@ -643,11 +680,11 @@ class GeminiStudyAssistant:
 
 
 
-        research_dossier = ""
+        research_dossier = rag_dossier or ""
 
-        sources: list[dict[str, str]] = []
+        sources: list[dict[str, str]] = list(rag_sources or [])
 
-        if self._client:
+        if self._client and not research_dossier:
 
             research_dossier, sources = fetch_verified_topic_notes(
 
@@ -753,7 +790,8 @@ class GeminiStudyAssistant:
 
                 '    - Tableau comparatif Markdown comparant 2 aspects majeurs (`| Critère | Notion A | Notion B |`).\\n'
 
-                '    - 2–3 Exemples résolus (Facile -> Moyen -> Examen) détaillant chaque étape de calcul et une vérification, plus une Liste de révision pour l\'examen.",\n'
+                '    - 2–3 Exemples résolus (Facile -> Moyen -> Examen) détaillant chaque étape de calcul et une vérification, plus une Liste de révision pour l\'examen.\\n'
+                '    - OBLIGATOIRE À LA FIN DU CHAPITRE : section ## Sujet d\'Examen Officiel (BEPC / Probatoire / Baccalauréat Cameroun, Session 2020–2026) adaptée à la classe de l\'élève (BEPC pour 6e-3e, Probatoire pour 2nde-1ère, Baccalauréat pour Terminale), avec année de session entre 2020 et 2026, barème détaillé en points, sous-questions 1, 2, 3, et Corrigé Officiel & Barème OBC complet.",\n'
 
                 '  "diagrams": [\n'
 
@@ -851,7 +889,8 @@ class GeminiStudyAssistant:
 
                 '    - Include a clear Markdown Comparison Table comparing two key concepts/forms/methods from this lesson (`| Aspect | Concept A | Concept B |`).\\n'
 
-                '    - Include 2–3 progressive Worked Examples (Easy -> Medium -> Exam-level) showing every single line of working and a Check step, plus a Quick Exam Revision Checklist.",\n'
+                '    - Include 2–3 progressive Worked Examples (Easy -> Medium -> Exam-level) showing every single line of working and a Check step, plus a Quick Exam Revision Checklist.\\n'
+                '    - MANDATORY AT THE END OF EVERY CHAPTER: include section ## Official Cameroon GCE Past Examination Question (2020–2026) adapted to the student\'s class (GCE O-Level for Form 1–5, GCE A-Level for Lower/Upper Sixth), labelled with an exam session year between 2020 and 2026, explicit mark allocation across parts (a), (b), (c), followed by the Official Marking Scheme & Model Solution.",\n'
 
                 '  "diagrams": [\n'
 
@@ -1001,15 +1040,21 @@ class GeminiStudyAssistant:
 
         num_questions: int = 5,
 
+        exam_mode: bool = False,
+
+        rag_context: str = "",
+
     ) -> tuple[str, list[QuizQuestion], str]:
 
         if not self._client:
+
+            prefix = "[Cameroon Exam Prep]" if exam_mode else "[Offline Demo]"
 
             sample = [
 
                 QuizQuestion(
 
-                    question=f"[Offline Demo MCQ] Which approach builds lasting mastery in '{topic_context.get('topic_title')}'?",
+                    question=f"{prefix} MCQ: Which approach builds lasting mastery in '{topic_context.get('topic_title')}'?",
 
                     question_type="mcq",
 
@@ -1035,7 +1080,7 @@ class GeminiStudyAssistant:
 
                 QuizQuestion(
 
-                    question=f"[Offline Demo Short Answer] State two key principles of '{topic_context.get('topic_title')}' and give one everyday example.",
+                    question=f"{prefix} Short Answer: State two key principles of '{topic_context.get('topic_title')}' and give one everyday example.",
 
                     question_type="short_answer",
 
@@ -1043,9 +1088,9 @@ class GeminiStudyAssistant:
 
                     expected_points=[
 
-                        "Clear accurate definition",
+                        "Clear accurate definition (2 marks)",
 
-                        "Relevant everyday or syllabus example",
+                        "Relevant Cameroon syllabus example (2 marks)",
 
                     ],
 
@@ -1055,7 +1100,7 @@ class GeminiStudyAssistant:
 
                 QuizQuestion(
 
-                    question=f"[Offline Demo Essay] Discuss why '{topic_context.get('topic_title')}' matters in real life and analyze two advantages and one limitation.",
+                    question=f"{prefix} Structured Exam: Discuss why '{topic_context.get('topic_title')}' matters in real life and analyze two advantages and one limitation.",
 
                     question_type="essay",
 
@@ -1063,11 +1108,11 @@ class GeminiStudyAssistant:
 
                     expected_points=[
 
-                        "Introduction defining the concept",
+                        "Introduction defining the concept (2 marks)",
 
-                        "Two explained advantages",
+                        "Two explained advantages (4 marks)",
 
-                        "One analyzed limitation",
+                        "One analyzed limitation & conclusion (2 marks)",
 
                     ],
 
@@ -1077,7 +1122,13 @@ class GeminiStudyAssistant:
 
             ]
 
-            return "Offline demo mixed quiz generated (MCQ + Short Answer + Essay).", sample, "offline-fallback"
+            msg = (
+                "Cameroon Exam Practice mock generated (Marking Scheme included)."
+                if exam_mode
+                else "Offline demo mixed quiz generated (MCQ + Short Answer + Essay)."
+            )
+
+            return msg, sample, "offline-fallback"
 
 
 
@@ -1086,6 +1137,20 @@ class GeminiStudyAssistant:
         lang = str((student_context or {}).get("preferred_language") or "en").strip().lower()
 
         is_fr = lang == "fr"
+
+        rag_block = f"\n{rag_context.strip()}\n" if (rag_context or "").strip() else ""
+        exam_extra_fr = (
+            "\nMODE EXAMEN OFFICIEL CAMEROUNAIS (BEPC / PROBATOIRE / BACCALAURÉAT) : "
+            "Structure l'épreuve exactement comme un sujet officiel MINESEC/OBC, avec barème détaillé dans expected_points (ex: 'Formule exacte (1 pt)', 'Application numérique + unité SI (2 pts)')."
+            if exam_mode
+            else ""
+        )
+        exam_extra_en = (
+            "\nCAMEROON OFFICIAL EXAM MODE (GCE O-LEVEL / A-LEVEL): "
+            "Format questions like official Cameroon GCE Board papers and include explicit mark allocations in expected_points (e.g., 'Correct formula (1 mark)', 'Substitution & SI unit (2 marks)')."
+            if exam_mode
+            else ""
+        )
 
 
 
@@ -1117,6 +1182,8 @@ class GeminiStudyAssistant:
 
                 f"{self._topic_context_str(topic_context)}\n"
 
+                f"{rag_block}"
+
                 f"Rédige un quiz complet de {num_questions} questions en français sur la leçon '{topic_context.get('topic_title')}' :\n"
 
                 f"- {mcq_count} questions à choix multiples (question_type='mcq', 4 options, 1 seule bonne réponse)\n"
@@ -1134,6 +1201,8 @@ class GeminiStudyAssistant:
                 )
 
                 + "Ancre les questions dans le contexte scolaire officiel camerounais avec pédagogie et précision."
+
+                + exam_extra_fr
 
             )
 
@@ -1163,6 +1232,8 @@ class GeminiStudyAssistant:
 
                 f"{self._topic_context_str(topic_context)}\n"
 
+                f"{rag_block}"
+
                 f"Create a rich mixed quiz of {num_questions} questions total:\n"
 
                 f"- {mcq_count} MCQ questions (question_type='mcq', 4 options each)\n"
@@ -1180,6 +1251,8 @@ class GeminiStudyAssistant:
                 )
 
                 + "Tailor scenarios so they feel relevant and engaging for this student."
+
+                + exam_extra_en
 
             )
 

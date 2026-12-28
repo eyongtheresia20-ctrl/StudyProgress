@@ -93,4 +93,9 @@ tunnel_daemon.py
 find_programme.py
 check_pg_counts.py
 migrate_to_supabase.py
+migrate_to_mongodb.py
+export_to_container.py
+backend/storage/
+database/supabase_reinforcements.sql
+
 

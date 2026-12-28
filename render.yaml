@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: kivora-api
+    runtime: docker
+    rootDir: backend
+    dockerfilePath: ./Dockerfile
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-flash-lite-latest
+      - key: AUTH_SECRET
+        generateValue: true
+      - key: CORS_ORIGINS
+        value: "*"
+      - key: APK_DOWNLOAD_URL
+        value: https://github.com/eyongtheresia20-ctrl/StudyProgress/releases/latest/download/Kivora.apk

@@ -5,6 +5,7 @@ import 'package:crypto/crypto.dart';
 import 'package:http/http.dart' as http;
 
 import '../models/study_models.dart';
+import 'curriculum_container_service.dart';
 
 String cleanSubjectName(String raw) {
   var s = raw.trim();
@@ -720,43 +721,22 @@ class SupabaseCloudService {
       offeredSubjects: offeredList,
     );
 
-    // 2. Fetch Progressions for this class
-    final todayIso = DateTime.now().toIso8601String().substring(0, 10);
-    Future<List> fetchProg(Map<String, dynamic> q) async {
-      final r = await http.get(_restUri('/official_progressions', q),
-          headers: _headers);
-      return r.statusCode == 200 ? (jsonDecode(r.body) as List) : [];
-    }
+    // 2 & 3. Fetch Container topics (cached/fast!) and Student Progress IN PARALLEL
+    final parallelResults = await Future.wait([
+      CurriculumContainerService.loadClassTopics(classId),
+      http
+          .get(
+            _restUri('/student_topic_progress',
+                {'user_id': 'eq.${user.id}', 'select': '*'}),
+            headers: _headers,
+          )
+          .timeout(const Duration(seconds: 10))
+          .catchError((_) => http.Response('[]', 500)),
+    ]);
 
-    var progList = await fetchProg({
-      'class_id': 'eq.$classId',
-      'start_date': 'lte.$todayIso',
-      'end_date': 'gte.$todayIso',
-      'order': 'week_number.asc,subject_name.asc',
-      'limit': '3000',
-    });
-    if (progList.isEmpty) {
-      progList = await fetchProg({
-        'class_id': 'eq.$classId',
-        'start_date': 'lte.$todayIso',
-        'order': 'start_date.desc,subject_name.asc',
-        'limit': '3000',
-      });
-    }
-    if (progList.isEmpty) {
-      progList = await fetchProg({
-        'class_id': 'eq.$classId',
-        'order': 'week_number.asc,subject_name.asc',
-        'limit': '3000',
-      });
-    }
-
-    // 3. Fetch Student's Topic Progress
-    final progressRes = await http.get(
-      _restUri(
-          '/student_topic_progress', {'user_id': 'eq.${user.id}', 'select': '*'}),
-      headers: _headers,
-    );
+    final containerTopics =
+        parallelResults[0] as List<Map<String, dynamic>>;
+    final progressRes = parallelResults[1] as http.Response;
     final Map<int, Map<String, dynamic>> progressMap = {};
     if (progressRes.statusCode == 200) {
       final prList = jsonDecode(progressRes.body) as List;
@@ -770,23 +750,36 @@ class SupabaseCloudService {
     final todayWeekday = now.weekday; // 1 = Mon, ..., 5 = Fri, 6 = Sat, 7 = Sun
     final todaySlot = todayWeekday <= 5 ? todayWeekday - 1 : 5;
 
+    final offeredLower = cleanOffered.map((s) => s.toLowerCase().trim()).toSet();
+    bool matchesOffered(String subject) {
+      if (offeredLower.isEmpty) return true;
+      final low = subject.toLowerCase().trim();
+      if (offeredLower.contains(low)) return true;
+      for (final o in offeredLower) {
+        if (o.length >= 4 && (low == o || low.startsWith('$o ') || o.startsWith('$low '))) {
+          return true;
+        }
+      }
+      return false;
+    }
+
     final allTopics = <OfficialProgression>[];
     final weeklyTopics = <OfficialProgression>[];
-    final classSubjectsSet = <String>{};
+    final classSubjectsSet = <String>{...cleanOffered};
 
     int understoodCount = 0;
     int needsRevisionCount = 0;
 
     final candidateTodayTopics = <OfficialProgression>[];
 
-    for (final row in progList) {
+    for (final row in containerTopics) {
       final pId = (row['id'] as num).toInt();
       final rawSubject = row['subject_name'] as String? ?? '';
       final pSubject = cleanSubjectName(rawSubject);
       if (pSubject.isEmpty) continue;
 
-      // If student has chosen offered subjects, strictly filter out unoffered subjects!
-      if (cleanOffered.isNotEmpty && !cleanOffered.contains(pSubject)) {
+      // Filter strictly according to the student's class & offered subjects!
+      if (!matchesOffered(pSubject)) {
         continue;
       }
       classSubjectsSet.add(pSubject);
@@ -802,7 +795,7 @@ class SupabaseCloudService {
 
       final progObj = OfficialProgression(
         id: pId,
-        subsystemId: (row['subsystem_id'] as num).toInt(),
+        subsystemId: (row['subsystem_id'] as num?)?.toInt() ?? subsystemId,
         classId: classId,
         subjectName: pSubject,
         topicTitle: row['topic_title'] as String? ?? '',
@@ -865,13 +858,19 @@ class SupabaseCloudService {
       }
     }
 
+    final orderedSubjects = <String>[
+      ...cleanOffered.toList()..sort(),
+      ...classSubjectsSet.where((s) => !cleanOffered.contains(s)).toList()
+        ..sort(),
+    ];
+
     return StudentHomeData(
       user: user,
       profile: profile,
       todayTopics: finalToday,
       weeklyTopics: weeklyTopics.take(15).toList(),
       allTopics: allTopics,
-      classSubjects: classSubjectsSet.toList()..sort(),
+      classSubjects: orderedSubjects,
       understoodCount: understoodCount,
       needsRevisionCount: needsRevisionCount,
       totalTopicsCount: allTopics.length,
@@ -1078,71 +1077,74 @@ Retourne STRICTEMENT du code JSON valide au format exact suivant, sans texte ava
     );
   }
 
-  // --- SUBJECTS OF A CLASS ---
+  // --- SUBJECTS OF A CLASS (From Curriculum Container) ---
   Future<List<String>> getClassSubjects(int classId) async {
-    final res = await http.get(
-      _restUri('/official_progressions',
-          {'class_id': 'eq.$classId', 'select': 'subject_name', 'limit': '3000'}),
-      headers: _headers,
-    );
-    if (res.statusCode != 200) return [];
-    final set = <String>{};
-    for (final r in jsonDecode(res.body) as List) {
-      final raw = (r['subject_name'] as String? ?? '').trim();
-      final cleaned = cleanSubjectName(raw);
-      if (cleaned.length > 1) set.add(cleaned);
-    }
-    return set.toList()..sort();
+    return CurriculumContainerService.getClassSubjects(classId);
   }
 
-  // --- EXPLORE TOPICS ---
+  // --- EXPLORE TOPICS (From Curriculum Container) ---
   Future<List<OfficialProgression>> exploreTopics({
     int? subsystemId,
     int? classId,
     String? subjectName,
     String? query,
-    int limit = 50,
+    int limit = 150,
   }) async {
-    final q = <String, dynamic>{
-      'order': 'week_number.asc,id.asc',
-      'limit': '$limit',
-    };
-    if (subsystemId != null) q['subsystem_id'] = 'eq.$subsystemId';
-    if (classId != null) q['class_id'] = 'eq.$classId';
-    if (subjectName != null && subjectName.isNotEmpty) {
-      final clean = cleanSubjectName(subjectName);
-      q['subject_name'] = 'ilike.*$clean*';
+    List<Map<String, dynamic>> rawList;
+    if (classId != null) {
+      rawList = await CurriculumContainerService.loadClassTopics(classId);
+    } else {
+      rawList = await CurriculumContainerService.loadRecentSampleTopics(limit: 400);
     }
-    if (query != null && query.trim().isNotEmpty) {
-      q['or'] =
-          '(topic_title.ilike.*${query.trim()}*,subject_name.ilike.*${query.trim()}*,subtopics.ilike.*${query.trim()}*)';
-    }
-    final res = await http.get(_restUri('/official_progressions', q),
-        headers: _headers);
-    if (res.statusCode != 200) return [];
-    final list = jsonDecode(res.body) as List;
+
+    final cleanTargetSubj = subjectName != null && subjectName.trim().isNotEmpty
+        ? cleanSubjectName(subjectName).toLowerCase()
+        : '';
+    final qLow = (query ?? '').trim().toLowerCase();
+
     final results = <OfficialProgression>[];
     final seen = <String>{};
-    for (final e in list) {
-      final title = (e['topic_title'] as String? ?? '').trim().toLowerCase();
-      if (title.isNotEmpty && seen.contains(title)) continue;
-      if (title.isNotEmpty) seen.add(title);
+    for (final e in rawList) {
+      if (subsystemId != null &&
+          (e['subsystem_id'] as num?)?.toInt() != subsystemId) {
+        continue;
+      }
+      final subj = cleanSubjectName((e['subject_name'] ?? '').toString());
+      final subjLow = subj.toLowerCase();
+      if (cleanTargetSubj.isNotEmpty &&
+          subjLow != cleanTargetSubj &&
+          !subjLow.contains(cleanTargetSubj) &&
+          !cleanTargetSubj.contains(subjLow)) {
+        continue;
+      }
+      final title = (e['topic_title'] ?? '').toString().trim();
+      final subtopics = (e['subtopics'] ?? '').toString();
+      if (qLow.isNotEmpty &&
+          !title.toLowerCase().contains(qLow) &&
+          !subjLow.contains(qLow) &&
+          !subtopics.toLowerCase().contains(qLow)) {
+        continue;
+      }
+      final dedupKey = '$subjLow::${title.toLowerCase()}';
+      if (title.isNotEmpty && !seen.add(dedupKey)) continue;
+
       results.add(
         OfficialProgression(
           id: (e['id'] as num).toInt(),
           subsystemId: (e['subsystem_id'] as num?)?.toInt() ?? 1,
-          classId: (e['class_id'] as num?)?.toInt() ?? 1,
-          subjectName: cleanSubjectName(e['subject_name'] as String? ?? ''),
-          topicTitle: e['topic_title'] as String? ?? '',
-          subtopics: e['subtopics'] as String?,
+          classId: (e['class_id'] as num?)?.toInt() ?? (classId ?? 1),
+          subjectName: subj,
+          topicTitle: title,
+          subtopics: subtopics.isEmpty ? null : subtopics,
           weekNumber: (e['week_number'] as num?)?.toInt() ?? 1,
-          startDate: e['start_date'] as String? ?? '',
-          endDate: e['end_date'] as String? ?? '',
-          studyDays: e['study_days'] as String?,
+          startDate: (e['start_date'] ?? '').toString(),
+          endDate: (e['end_date'] ?? '').toString(),
+          studyDays: (e['study_days'] ?? '').toString(),
           studentStatus: 'not_started',
           understandingLevel: 'none',
         ),
       );
+      if (results.length >= limit) break;
     }
     return results;
   }

@@ -59,38 +59,22 @@ class _StudentHomeScreenState extends State<StudentHomeScreen> {
 
   int _tabIndex = 0;
 
-  int? _aiProgressionId;
-
-  String? _aiSubjectName;
-
-  String? _aiTopicTitle;
-
-
-
   void _openAiTutor(
-
     int? progressionId,
-
     AppStrings s, {
-
     String? subjectName,
-
     String? topicTitle,
-
   }) {
-
-    setState(() {
-
-      _aiProgressionId = progressionId;
-
-      _aiSubjectName = subjectName;
-
-      _aiTopicTitle = topicTitle;
-
-      _tabIndex = 3;
-
-    });
-
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => AiTutorScreen(
+          initialProgressionId: progressionId,
+          initialSubjectName: subjectName,
+          initialTopicTitle: topicTitle,
+          onBack: () => Navigator.of(context).maybePop(),
+        ),
+      ),
+    );
   }
 
 
@@ -127,7 +111,7 @@ class _StudentHomeScreenState extends State<StudentHomeScreen> {
 
         builder: (_) => NotificationsScreen(
 
-          onOpenTab: (tab) => setState(() => _tabIndex = tab),
+          onOpenTab: (tab) => setState(() => _tabIndex = tab.clamp(0, 4)),
 
           onOpenAiTopic: (id) => _openAiTutor(id, s),
 
@@ -325,18 +309,6 @@ class _StudentHomeScreenState extends State<StudentHomeScreen> {
 
       ),
 
-      AiTutorScreen(
-
-        initialProgressionId: _aiProgressionId,
-
-        initialSubjectName: _aiSubjectName,
-
-        initialTopicTitle: _aiTopicTitle,
-
-        onBack: () => setState(() => _tabIndex = 0),
-
-      ),
-
       _ProgressJourneyTab(
 
         home: home,
@@ -461,7 +433,7 @@ class _StudentHomeScreenState extends State<StudentHomeScreen> {
 
                 if (value == 'profile') {
 
-                  setState(() => _tabIndex = 5);
+                  setState(() => _tabIndex = 4);
 
                 } else if (value == 'logout') {
 
@@ -605,12 +577,6 @@ class _StudentHomeScreenState extends State<StudentHomeScreen> {
 
             label: s.navExplore,
 
-          ),
-
-          NavigationDestination(
-            icon: const Icon(Icons.auto_awesome_outlined),
-            selectedIcon: const Icon(Icons.auto_awesome, color: Color(0xFF7C3AED)),
-            label: s.isFr ? 'IA' : 'AI',
           ),
 
           NavigationDestination(
@@ -2436,9 +2402,8 @@ class _ExploreTabState extends State<_ExploreTab> {
     try {
 
       final list = await context.read<StudyProvider>().api.exploreTopics(
-
+            classId: widget.home?.profile.classId,
             query: q,
-
           );
 
       if (mounted) setState(() => _results = list);
@@ -3091,21 +3056,25 @@ class _ExploreTabState extends State<_ExploreTab> {
 
     final s = widget.s;
 
-    final classSubjects = widget.home?.classSubjects ?? [];
+    final offeredSubjects = widget.home?.profile.offeredSubjects ?? [];
 
-    final cleanSubjects = classSubjects
+    final classSubjects = [
+      ...offeredSubjects,
+      ...(widget.home?.classSubjects ?? []),
+    ];
 
-        .map((name) => _cleanSubjectDisplayName(name))
-
-        .where((subj) =>
-
-            subj.length > 2 &&
-
-            !RegExp(r'^(?:[A-Z]{1,3}|classe|section|groupe)$', caseSensitive: false).hasMatch(subj))
-
-        .toSet()
-
-        .toList();
+    final seenLower = <String>{};
+    final cleanSubjects = <String>[];
+    for (final name in classSubjects) {
+      final subj = _cleanSubjectDisplayName(name);
+      final low = subj.toLowerCase();
+      if (subj.length > 2 &&
+          !RegExp(r'^(?:[A-Z]{1,3}|classe|section|groupe)$', caseSensitive: false)
+              .hasMatch(subj) &&
+          seenLower.add(low)) {
+        cleanSubjects.add(subj);
+      }
+    }
 
     final subjects = cleanSubjects.isNotEmpty
 

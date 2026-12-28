@@ -92,7 +92,7 @@ class StudyProvider extends ChangeNotifier {
     _isBootstrapping = true;
     notifyListeners();
 
-    final minSplashDelay = Future<void>.delayed(const Duration(milliseconds: 1200));
+    final minSplashDelay = Future<void>.delayed(const Duration(milliseconds: 250));
 
     final prefs = await SharedPreferences.getInstance();
     final isDesktopOrWeb = kIsWeb ||
@@ -115,6 +115,28 @@ class StudyProvider extends ChangeNotifier {
         // Restore cached dashboard immediately for instant rendering without loading delay
         await _restoreCachedDashboard(_user!.id, _user!.role);
       } catch (_) {}
+    }
+
+    final hasWarmCache = _token != null &&
+        _token!.isNotEmpty &&
+        _user != null &&
+        (_studentHome != null || _adminDashboard != null);
+
+    if (hasWarmCache) {
+      // Instant launch from cached dashboard; refresh live data silently in background!
+      await minSplashDelay;
+      _isBootstrapping = false;
+      notifyListeners();
+      Future(() async {
+        try {
+          await Future.wait([
+            loadSubsystems(),
+            api.getMe().then((u) => _user = u),
+          ]);
+          await refreshDashboard();
+        } catch (_) {}
+      });
+      return;
     }
 
     try {

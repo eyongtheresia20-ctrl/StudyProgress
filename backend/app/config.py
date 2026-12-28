@@ -12,7 +12,8 @@ class Settings(BaseSettings):
     mysql_database: str = "study_progress_db"
 
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-3.1-flash-lite"
+    gemini_model: str = "gemini-flash-lite-latest"
+    apk_download_url: str = "https://github.com/eyongtheresia20-ctrl/StudyProgress/releases/latest/download/Kivora.apk"
 
     auth_secret: str = "studyprogress-cameroon-dev-secret-change-in-env"
     token_ttl_hours: int = 168

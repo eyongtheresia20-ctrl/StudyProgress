@@ -734,6 +734,9 @@ class AiResponse {
   final SimulationData? simulation;
   final String? scoreSummary;
   final bool progressUpdated;
+  final String? tutorMode;
+  final bool safetyFlagged;
+  final int flashcardsCreated;
 
   AiResponse({
     required this.interactionType,
@@ -746,6 +749,9 @@ class AiResponse {
     this.simulation,
     this.scoreSummary,
     this.progressUpdated = false,
+    this.tutorMode,
+    this.safetyFlagged = false,
+    this.flashcardsCreated = 0,
   });
 
   factory AiResponse.fromJson(Map<String, dynamic> json) {
@@ -777,6 +783,9 @@ class AiResponse {
       simulation: rawSim != null ? SimulationData.fromJson(rawSim) : null,
       scoreSummary: json['score_summary'] as String?,
       progressUpdated: json['progress_updated'] as bool? ?? false,
+      tutorMode: json['tutor_mode'] as String?,
+      safetyFlagged: json['safety_flagged'] as bool? ?? false,
+      flashcardsCreated: (json['flashcards_created'] as num?)?.toInt() ?? 0,
     );
   }
 }

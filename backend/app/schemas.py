@@ -8,6 +8,7 @@ UserRole = Literal["student", "admin"]
 UnderstandingLevel = Literal["none", "partial", "full"]
 TopicStatus = Literal["not_started", "in_progress", "needs_revision", "understood"]
 AiInteractionType = Literal["chat", "quiz", "summary", "simulation", "check"]
+TutorMode = Literal["guided", "direct"]
 
 
 class RegisterRequest(BaseModel):
@@ -206,6 +207,7 @@ class AiAskRequest(BaseModel):
     subject_name: Optional[str] = Field(default=None, max_length=100)
     topic_title: Optional[str] = Field(default=None, max_length=200)
     question: str = Field(default="", max_length=4000)
+    tutor_mode: TutorMode = "guided"
 
 
 class AiTopicActionRequest(BaseModel):
@@ -213,6 +215,7 @@ class AiTopicActionRequest(BaseModel):
     subject_name: Optional[str] = Field(default=None, max_length=100)
     topic_title: Optional[str] = Field(default=None, max_length=200)
     num_questions: int = Field(default=4, ge=1, le=10)
+    exam_mode: bool = False
 
 
 class QuizQuestion(BaseModel):
@@ -321,6 +324,9 @@ class AiResponseOut(BaseModel):
     simulation: Optional[SimulationData] = None
     score_summary: Optional[str] = None
     progress_updated: bool = False
+    tutor_mode: Optional[str] = None
+    safety_flagged: bool = False
+    flashcards_created: int = 0
 
 
 class TopicProgressUpdateRequest(BaseModel):
@@ -350,3 +356,77 @@ class AiHistoryItemOut(BaseModel):
 class AiTranscribeOut(BaseModel):
     text: str
     model_used: str
+
+
+class AiFeedbackFlagRequest(BaseModel):
+    progression_id: Optional[int] = None
+    interaction_type: str = Field(default="chat", max_length=30)
+    reason: str = Field(..., min_length=2, max_length=80)
+    comment: Optional[str] = Field(default=None, max_length=1000)
+    prompt_excerpt: Optional[str] = Field(default=None, max_length=1000)
+    response_excerpt: Optional[str] = Field(default=None, max_length=1500)
+
+
+class AiFeedbackFlagOut(BaseModel):
+    id: int
+    user_id: int
+    progression_id: Optional[int] = None
+    interaction_type: str = "chat"
+    reason: str
+    comment: Optional[str] = None
+    prompt_excerpt: Optional[str] = None
+    response_excerpt: Optional[str] = None
+    status: str = "open"
+    created_at: Optional[Any] = None
+
+
+class FlashcardOut(BaseModel):
+    id: int
+    progression_id: Optional[int] = None
+    subject_name: str = ""
+    topic_title: str = ""
+    front_text: str
+    back_text: str
+    trap_note: Optional[str] = None
+    mastery_level: int = 0
+    next_review_date: Any = None
+
+
+class FlashcardReviewRequest(BaseModel):
+    remembered: bool = True
+
+
+class AdminKnowledgeChunkCreate(BaseModel):
+    subsystem_id: Optional[int] = None
+    class_id: Optional[int] = None
+    progression_id: Optional[int] = None
+    subject_name: str = Field(..., min_length=1, max_length=100)
+    topic_title: str = Field(..., min_length=1, max_length=200)
+    language: Literal["en", "fr"] = "en"
+    source_name: str = Field(default="MINESEC Verified Note", max_length=120)
+    source_title: str = Field(default="", max_length=200)
+    source_url: str = Field(default="", max_length=500)
+    chunk_text: str = Field(..., min_length=20, max_length=8000)
+
+
+class AdminQualityOverviewOut(BaseModel):
+    knowledge_chunks_count: int = 0
+    cached_notes_count: int = 0
+    open_flags_count: int = 0
+    safety_events_count: int = 0
+    difficult_topics: list[dict[str, Any]] = Field(default_factory=list)
+    flagged_answers: list[AiFeedbackFlagOut] = Field(default_factory=list)
+    cached_notes: list[dict[str, Any]] = Field(default_factory=list)
+    recent_safety_logs: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class OfflineTopicPackOut(BaseModel):
+    progression_id: Optional[int] = None
+    subject_name: str
+    topic_title: str
+    language: str
+    notes_markdown: str
+    sources: list[dict[str, str]] = Field(default_factory=list)
+    diagrams: list[NoteDiagram] = Field(default_factory=list)
+    quiz: list[QuizQuestion] = Field(default_factory=list)
+    generated_at: str

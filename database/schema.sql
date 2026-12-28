@@ -151,3 +151,93 @@ CREATE TABLE IF NOT EXISTS `ai_interactions` (
     FOREIGN KEY (`progression_id`) REFERENCES `official_progressions` (`id`)
     ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `knowledge_chunks` (
+  `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  `subsystem_id` INT UNSIGNED DEFAULT NULL,
+  `class_id` INT UNSIGNED DEFAULT NULL,
+  `progression_id` INT UNSIGNED DEFAULT NULL,
+  `subject_name` VARCHAR(100) NOT NULL DEFAULT '',
+  `topic_title` VARCHAR(200) NOT NULL DEFAULT '',
+  `language` VARCHAR(8) NOT NULL DEFAULT 'en',
+  `source_name` VARCHAR(120) NOT NULL DEFAULT 'Web Reference',
+  `source_title` VARCHAR(200) NOT NULL DEFAULT '',
+  `source_url` VARCHAR(500) NOT NULL DEFAULT '',
+  `chunk_index` SMALLINT UNSIGNED NOT NULL DEFAULT 0,
+  `chunk_text` TEXT NOT NULL,
+  `keywords_json` TEXT DEFAULT NULL,
+  `verified_by_admin` TINYINT(1) NOT NULL DEFAULT 0,
+  `created_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  KEY `idx_kc_topic_lang` (`subject_name`, `language`),
+  KEY `idx_kc_prog` (`progression_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `cached_topic_notes` (
+  `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  `progression_id` INT UNSIGNED DEFAULT NULL,
+  `subsystem_id` INT UNSIGNED DEFAULT NULL,
+  `class_id` INT UNSIGNED DEFAULT NULL,
+  `subject_name` VARCHAR(100) NOT NULL DEFAULT '',
+  `topic_title` VARCHAR(200) NOT NULL DEFAULT '',
+  `language` VARCHAR(8) NOT NULL DEFAULT 'en',
+  `notes_markdown` MEDIUMTEXT NOT NULL,
+  `sources_json` MEDIUMTEXT DEFAULT NULL,
+  `diagrams_json` MEDIUMTEXT DEFAULT NULL,
+  `simulation_json` MEDIUMTEXT DEFAULT NULL,
+  `model_used` VARCHAR(80) NOT NULL DEFAULT 'gemini',
+  `verified_by_admin` TINYINT(1) NOT NULL DEFAULT 0,
+  `updated_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  KEY `idx_ctn_lookup` (`progression_id`, `language`),
+  KEY `idx_ctn_topic_lang` (`subject_name`, `topic_title`, `language`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `ai_feedback_flags` (
+  `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  `user_id` INT UNSIGNED NOT NULL,
+  `progression_id` INT UNSIGNED DEFAULT NULL,
+  `interaction_type` VARCHAR(30) NOT NULL DEFAULT 'chat',
+  `reason` VARCHAR(80) NOT NULL,
+  `comment` TEXT DEFAULT NULL,
+  `prompt_excerpt` TEXT DEFAULT NULL,
+  `response_excerpt` TEXT DEFAULT NULL,
+  `status` ENUM('open', 'reviewed', 'resolved') NOT NULL DEFAULT 'open',
+  `created_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  KEY `idx_aff_status` (`status`),
+  KEY `idx_aff_user` (`user_id`),
+  CONSTRAINT `fk_aff_user`
+    FOREIGN KEY (`user_id`) REFERENCES `users` (`id`)
+    ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `student_flashcards` (
+  `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  `user_id` INT UNSIGNED NOT NULL,
+  `progression_id` INT UNSIGNED DEFAULT NULL,
+  `subject_name` VARCHAR(100) NOT NULL DEFAULT '',
+  `topic_title` VARCHAR(200) NOT NULL DEFAULT '',
+  `front_text` TEXT NOT NULL,
+  `back_text` TEXT NOT NULL,
+  `trap_note` TEXT DEFAULT NULL,
+  `mastery_level` TINYINT UNSIGNED NOT NULL DEFAULT 0,
+  `next_review_date` DATE NOT NULL,
+  `created_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  KEY `idx_sf_user_review` (`user_id`, `next_review_date`),
+  CONSTRAINT `fk_sf_user`
+    FOREIGN KEY (`user_id`) REFERENCES `users` (`id`)
+    ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `safety_audit_logs` (
+  `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  `user_id` INT UNSIGNED DEFAULT NULL,
+  `category` VARCHAR(60) NOT NULL,
+  `action_taken` VARCHAR(40) NOT NULL DEFAULT 'blocked',
+  `prompt_excerpt` VARCHAR(500) NOT NULL DEFAULT '',
+  `created_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  KEY `idx_sal_created` (`created_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

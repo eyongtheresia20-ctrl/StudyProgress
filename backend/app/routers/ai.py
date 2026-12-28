@@ -10,74 +10,45 @@ import re
 
 
 
+from datetime import date, datetime, timedelta
 from typing import Any, Optional
-
-
 
 logger = logging.getLogger(__name__)
 
-
-
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, UploadFile
-
-
 
 from pymysql.connections import Connection
 
-
-
 from app.database import get_db
-
-
 
 from app.routers.curriculum import record_student_topic_progress
 
-
-
 from app.schemas import (
-
-
-
     AiAskRequest,
-
-
-
-    AiTranslateRequest,
-
-
-
-    AiTranslateOut,
-
-
-
+    AiFeedbackFlagOut,
+    AiFeedbackFlagRequest,
     AiHistoryItemOut,
-
-
-
     AiResponseOut,
-
-
-
     AiTopicActionRequest,
-
-
-
     AiTranscribeOut,
-
-
-
+    AiTranslateOut,
+    AiTranslateRequest,
+    FlashcardOut,
+    FlashcardReviewRequest,
     NoteDiagram,
-
-
-
+    OfflineTopicPackOut,
     QuizQuestion,
-
-
-
     SimulationData,
+)
 
-
-
+from app.services.rag_service import (
+    check_student_safety,
+    create_mistake_flashcards,
+    ensure_reinforcement_tables,
+    get_cached_topic_note,
+    log_safety_event,
+    retrieve_or_research_knowledge,
+    save_cached_topic_note,
 )
 
 
@@ -1092,112 +1063,80 @@ def ask_ai_tutor(
 
     effective_q = payload.question.strip() or ("Bonjour !" if (x_app_language or "").startswith("fr") else "Hello!")
 
+    req_lang = str((student_ctx or {}).get("preferred_language") or "en").strip().lower()
+    is_fr = req_lang == "fr"
 
+    # Minor safety & academic integrity guardrail
+    safety_hit = check_student_safety(effective_q, is_fr=is_fr)
+    if safety_hit:
+        cat, safe_reply = safety_hit
+        log_safety_event(db, user_id, cat, "blocked", effective_q)
+        return AiResponseOut(
+            interaction_type="chat",
+            content=safe_reply,
+            model_used="kivora-safety-guard",
+            tutor_mode=payload.tutor_mode,
+            safety_flagged=True,
+        )
+
+    is_greeting = bool(
+        re.match(
+            r"^(?:hello|hi|hey|bonjour|salut|coucou|good\s+morning|bonsoir)[\s!.]*$",
+            effective_q,
+            flags=re.IGNORECASE,
+        )
+    )
+    rag_dossier = ""
+    rag_sources: list[dict[str, str]] = []
+    if not is_greeting and assistant._client is not None:
+        rag_dossier, rag_sources = retrieve_or_research_knowledge(
+            db,
+            query=effective_q,
+            subject_name=str((topic_ctx or {}).get("subject_name") or payload.subject_name or ""),
+            topic_title=str((topic_ctx or {}).get("topic_title") or payload.topic_title or ""),
+            subtopics=(topic_ctx or {}).get("subtopics"),
+            progression_id=payload.progression_id,
+            class_name=(student_ctx or {}).get("class_name"),
+            language=req_lang,
+            auto_fetch=True,
+        )
 
     answer, model_used = assistant.ask_tutor(
-
-
-
-        effective_q, topic_ctx, student_ctx, conversation_history=history
-
-
-
+        effective_q,
+        topic_ctx,
+        student_ctx,
+        conversation_history=history,
+        tutor_mode=payload.tutor_mode,
+        rag_context=rag_dossier,
     )
 
-
-
-    answer, simulation = answer, None
-
-
-
-    simulation=None
-
-
+    answer, simulation = extract_optional_simulation(answer)
 
     _save_interaction(
-
-
-
         db,
-
-
-
         user_id,
-
-
-
         payload.progression_id,
-
-
-
         "chat",
-
-
-
         effective_q,
-
-
-
-        _pack_rich_response(answer, simulation=None),
-
-
-
+        _pack_rich_response(answer, sources=rag_sources or None, simulation=simulation),
     )
-
-
 
     prog_updated = record_student_topic_progress(
-
-
-
         db=db,
-
-
-
         user_id=user_id,
-
-
-
         progression_id=payload.progression_id,
-
-
-
         status="in_progress",
-
-
-
         understanding_level="partial",
-
-
-
     )
 
-
-
     return AiResponseOut(
-
-
-
         interaction_type="chat",
-
-
-
         content=answer,
-
-
-
         model_used=model_used,
-
-
-
-        simulation=None,
-
-
-
+        sources=rag_sources,
+        simulation=simulation,
         progress_updated=prog_updated,
-
-
-
+        tutor_mode=payload.tutor_mode,
     )
 
 
@@ -1280,151 +1219,119 @@ def summarize_topic(
 
     cache_key = f"{user_id}|{payload.progression_id}|{str(topic_ctx.get('topic_title','')).strip().lower()}|{req_lang}"
 
-
-
     if cache_key in _SUMMARY_CACHE:
-
-
-
         return _SUMMARY_CACHE[cache_key]
 
+    # Check persistent DB cache (`cached_topic_notes`) before calling LLM
+    cached_row = get_cached_topic_note(
+        db,
+        progression_id=payload.progression_id,
+        subject_name=str(topic_ctx.get("subject_name") or ""),
+        topic_title=str(topic_ctx.get("topic_title") or ""),
+        language=req_lang,
+    )
+    if cached_row and assistant._client is not None:
+        try:
+            c_sources = json.loads(cached_row.get("sources_json") or "[]")
+            c_diagrams = [
+                NoteDiagram(**d)
+                for d in json.loads(cached_row.get("diagrams_json") or "[]")
+                if isinstance(d, dict)
+            ]
+            raw_sim = cached_row.get("simulation_json")
+            c_sim = SimulationData(**json.loads(raw_sim)) if raw_sim else None
+            cached_result = AiResponseOut(
+                interaction_type="summary",
+                content=str(cached_row.get("notes_markdown") or ""),
+                model_used=f"{cached_row.get('model_used') or 'gemini'} (cached)",
+                sources=c_sources if isinstance(c_sources, list) else [],
+                diagrams=c_diagrams,
+                simulation=c_sim,
+                progress_updated=record_student_topic_progress(
+                    db=db,
+                    user_id=user_id,
+                    progression_id=payload.progression_id,
+                    status="in_progress",
+                    understanding_level="partial",
+                ),
+            )
+            _SUMMARY_CACHE[cache_key] = cached_result
+            return cached_result
+        except Exception:
+            pass
 
+    rag_dossier = ""
+    rag_sources: list[dict[str, str]] = []
+    if assistant._client is not None:
+        rag_dossier, rag_sources = retrieve_or_research_knowledge(
+            db,
+            query=str(topic_ctx.get("topic_title") or ""),
+            subject_name=str(topic_ctx.get("subject_name") or ""),
+            topic_title=str(topic_ctx.get("topic_title") or ""),
+            subtopics=topic_ctx.get("subtopics"),
+            progression_id=payload.progression_id,
+            subsystem_id=topic_ctx.get("subsystem_id"),
+            class_id=topic_ctx.get("class_id"),
+            class_name=(student_ctx or {}).get("class_name"),
+            language=req_lang,
+            auto_fetch=True,
+        )
 
-    summary, model_used, sources, diagrams, _ = assistant.summarize_topic(
-
-
-
-        topic_ctx, student_ctx
-
-
-
+    summary, model_used, sources, diagrams, simulation = assistant.summarize_topic(
+        topic_ctx,
+        student_ctx,
+        rag_dossier=rag_dossier,
+        rag_sources=rag_sources,
     )
 
-
-
-    simulation=None
-
-
+    save_cached_topic_note(
+        db,
+        progression_id=payload.progression_id,
+        subsystem_id=topic_ctx.get("subsystem_id"),
+        class_id=topic_ctx.get("class_id"),
+        subject_name=str(topic_ctx.get("subject_name") or ""),
+        topic_title=str(topic_ctx.get("topic_title") or ""),
+        language=req_lang,
+        notes_markdown=summary,
+        sources=sources,
+        diagrams=[d.model_dump() for d in diagrams],
+        simulation=simulation.model_dump() if simulation is not None else None,
+        model_used=model_used,
+    )
 
     _save_interaction(
-
-
-
         db,
-
-
-
         user_id,
-
-
-
         payload.progression_id,
-
-
-
         "summary",
-
-
-
         topic_ctx["topic_title"],
-
-
-
         _pack_rich_response(
-
-
-
             summary,
-
-
-
             sources=sources,
-
-
-
             diagrams=diagrams,
-
-
-
-            simulation=None,
-
-
-
+            simulation=simulation,
         ),
-
-
-
     )
-
-
 
     prog_updated = record_student_topic_progress(
-
-
-
         db=db,
-
-
-
         user_id=user_id,
-
-
-
         progression_id=payload.progression_id,
-
-
-
         status="in_progress",
-
-
-
         understanding_level="partial",
-
-
-
     )
-
-
 
     result = AiResponseOut(
-
-
-
         interaction_type="summary",
-
-
-
         content=summary,
-
-
-
         model_used=model_used,
-
-
-
         sources=sources,
-
-
-
         diagrams=diagrams,
-
-
-
-        simulation=None,
-
-
-
+        simulation=simulation,
         progress_updated=prog_updated,
-
-
-
     )
 
-
-
     _SUMMARY_CACHE[cache_key] = result
-
-
 
     return result
 
@@ -1506,121 +1413,61 @@ def generate_quiz(
 
 
 
-    cache_key = f"{user_id}|{payload.progression_id}|{str(topic_ctx.get('topic_title','')).strip().lower()}|{effective_lang}"
-
-
+    cache_key = f"{user_id}|{payload.progression_id}|{str(topic_ctx.get('topic_title','')).strip().lower()}|{effective_lang}|exam={payload.exam_mode}"
 
     if cache_key in _QUIZ_CACHE:
-
-
-
         return _QUIZ_CACHE[cache_key]
 
-
+    rag_dossier = ""
+    rag_sources: list[dict[str, str]] = []
+    if assistant._client is not None:
+        rag_dossier, rag_sources = retrieve_or_research_knowledge(
+            db,
+            query=str(topic_ctx.get("topic_title") or ""),
+            subject_name=str(topic_ctx.get("subject_name") or ""),
+            topic_title=str(topic_ctx.get("topic_title") or ""),
+            subtopics=topic_ctx.get("subtopics"),
+            progression_id=payload.progression_id,
+            class_name=(student_ctx or {}).get("class_name"),
+            language=effective_lang,
+            auto_fetch=True,
+        )
 
     summary_text, questions, model_used = assistant.generate_quiz(
-
-
-
-        topic_ctx, student_ctx, num_questions=payload.num_questions
-
-
-
+        topic_ctx,
+        student_ctx,
+        num_questions=payload.num_questions,
+        exam_mode=payload.exam_mode,
+        rag_context=rag_dossier,
     )
-
-
 
     _save_interaction(
-
-
-
         db,
-
-
-
         user_id,
-
-
-
         payload.progression_id,
-
-
-
         "quiz",
-
-
-
-        f"Quiz ({len(questions)}Q): {topic_ctx['topic_title']}",
-
-
-
+        f"{'Exam Practice' if payload.exam_mode else 'Quiz'} ({len(questions)}Q): {topic_ctx['topic_title']}",
         json.dumps([q.model_dump() for q in questions]),
-
-
-
     )
-
-
 
     prog_updated = record_student_topic_progress(
-
-
-
         db=db,
-
-
-
         user_id=user_id,
-
-
-
         progression_id=payload.progression_id,
-
-
-
         status="in_progress",
-
-
-
         understanding_level="partial",
-
-
-
     )
-
-
 
     result = AiResponseOut(
-
-
-
         interaction_type="quiz",
-
-
-
         content=summary_text,
-
-
-
         model_used=model_used,
-
-
-
         quiz=questions,
-
-
-
+        sources=rag_sources,
         progress_updated=prog_updated,
-
-
-
     )
 
-
-
     _QUIZ_CACHE[cache_key] = result
-
-
 
     return result
 
@@ -1952,100 +1799,50 @@ async def grade_quiz_submission(
 
     topic_label = (topic_ctx or {}).get("topic_title") or topic_title or "Quiz Check"
 
-
+    is_fr = str((student_ctx or {}).get("preferred_language") or "en").lower() == "fr"
+    flashcards_created = 0
+    if score_percent < 75 or (weak_concepts and weak_concepts.strip()):
+        weak_payload = (weak_concepts or "").strip() or (
+            f"Révision nécessaire sur {topic_label} (score {score_percent}%)"
+            if is_fr
+            else f"Needs revision on {topic_label} (score {score_percent}%)"
+        )
+        flashcards_created = create_mistake_flashcards(
+            db,
+            user_id=user_id,
+            progression_id=progression_id,
+            subject_name=str((topic_ctx or {}).get("subject_name") or subject_name or ""),
+            topic_title=str(topic_label),
+            weak_concepts=weak_payload,
+            is_fr=is_fr,
+        )
 
     prompt_tag = " ".join([f"Quiz Grade ({score_summary}): {topic_label}", *img_tags]).strip()
 
-
-
     _save_interaction(
-
-
-
         db,
-
-
-
         user_id,
-
-
-
         progression_id,
-
-
-
         "simulation",
-
-
-
         prompt_tag,
-
-
-
         _pack_rich_response(
-
-
-
             feedback,
-
-
-
-            simulation=None,
-
-
-
+            simulation=simulation,
             quiz=quiz_items or None,
-
-
-
             score_summary=score_summary,
-
-
-
         ),
-
-
-
     )
 
-
-
     return AiResponseOut(
-
-
-
         interaction_type="simulation",
-
-
-
         content=feedback,
-
-
-
         model_used=model_used,
-
-
-
         quiz=quiz_items or None,
-
-
-
         video_suggestions=video_suggestions,
-
-
-
-        simulation=None,
-
-
-
+        simulation=simulation,
         score_summary=score_summary,
-
-
-
         progress_updated=prog_updated,
-
-
-
+        flashcards_created=flashcards_created,
     )
 
 
@@ -2072,7 +1869,7 @@ async def ask_ai_tutor_multimodal(
 
     topic_title: Optional[str] = Form(None),
 
-
+    tutor_mode: str = Form("guided"),
 
     files: list[UploadFile] = File(default=[]),
 
@@ -2198,146 +1995,75 @@ async def ask_ai_tutor_multimodal(
 
 
 
+    req_lang = str((student_ctx or {}).get("preferred_language") or "en").strip().lower()
+    safety_hit = check_student_safety(clean_q, is_fr=(req_lang == "fr"))
+    if safety_hit:
+        cat, safe_reply = safety_hit
+        log_safety_event(db, user_id, cat, "blocked", clean_q)
+        return AiResponseOut(
+            interaction_type="chat",
+            content=safe_reply,
+            model_used="kivora-safety-guard",
+            tutor_mode=tutor_mode,
+            safety_flagged=True,
+        )
+
+    rag_dossier = ""
+    rag_sources: list[dict[str, str]] = []
+    if assistant._client is not None and (clean_q or topic_ctx):
+        rag_dossier, rag_sources = retrieve_or_research_knowledge(
+            db,
+            query=clean_q or str((topic_ctx or {}).get("topic_title") or ""),
+            subject_name=str((topic_ctx or {}).get("subject_name") or subject_name or ""),
+            topic_title=str((topic_ctx or {}).get("topic_title") or topic_title or ""),
+            subtopics=(topic_ctx or {}).get("subtopics"),
+            progression_id=progression_id,
+            class_name=(student_ctx or {}).get("class_name"),
+            language=req_lang,
+            auto_fetch=True,
+        )
+
     history = _fetch_recent_conversation(db, user_id, progression_id=progression_id, limit=4) if progression_id else []
 
-
-
     answer, model_used = assistant.ask_tutor_multimodal(
-
-
-
         question=clean_q,
-
-
-
         topic_context=topic_ctx,
-
-
-
         student_context=student_ctx,
-
-
-
         attachments=attachments,
-
-
-
         conversation_history=history,
-
-
-
+        tutor_mode=tutor_mode,
+        rag_context=rag_dossier,
     )
 
-
-
-    answer, simulation = answer, None
-
-
-
-    # Only build simulation if user explicitly asked for one
-
-
-
-    q_lower = clean_q.lower()
-
-
-
-    if simulation is None and any(w in q_lower for w in ("simul", "animat", "video")):
-
-
-
-        simulation = None
-
-
+    answer, simulation = extract_optional_simulation(answer)
 
     saved_prompt = " ".join([*tags, clean_q]).strip() or "[Media question]"
 
-
-
     _save_interaction(
-
-
-
         db,
-
-
-
         user_id,
-
-
-
         progression_id,
-
-
-
         "chat",
-
-
-
         saved_prompt,
-
-
-
-        _pack_rich_response(answer, simulation=None),
-
-
-
+        _pack_rich_response(answer, sources=rag_sources or None, simulation=simulation),
     )
-
-
 
     prog_updated = record_student_topic_progress(
-
-
-
         db=db,
-
-
-
         user_id=user_id,
-
-
-
         progression_id=progression_id,
-
-
-
         status="in_progress",
-
-
-
         understanding_level="partial",
-
-
-
     )
 
-
-
     return AiResponseOut(
-
-
-
         interaction_type="chat",
-
-
-
         content=answer,
-
-
-
         model_used=model_used,
-
-
-
-        simulation=None,
-
-
-
+        sources=rag_sources,
+        simulation=simulation,
         progress_updated=prog_updated,
-
-
-
+        tutor_mode=tutor_mode,
     )
 
 
@@ -2879,6 +2605,206 @@ def clear_all_ai_history(
 
 
     return {"status": "ok", "cleared": True}
+
+
+@router.post("/exam-practice", response_model=AiResponseOut)
+def generate_cameroon_exam_practice(
+    payload: AiTopicActionRequest,
+    x_app_language: Optional[str] = Header(default=None, alias="X-App-Language"),
+    current_user: dict = Depends(get_current_user),
+    db: Connection = Depends(get_db),
+    assistant: GeminiStudyAssistant = Depends(get_ai_assistant),
+) -> AiResponseOut:
+    """Generate a timed Cameroon Official Exam mock (BEPC/Probatoire/Bac or GCE O/A-Level) with marking scheme."""
+    exam_payload = payload.model_copy(update={"exam_mode": True})
+    return generate_quiz(
+        payload=exam_payload,
+        x_app_language=x_app_language,
+        current_user=current_user,
+        db=db,
+        assistant=assistant,
+    )
+
+
+@router.post("/feedback", response_model=AiFeedbackFlagOut, status_code=201)
+def submit_ai_feedback_flag(
+    payload: AiFeedbackFlagRequest,
+    current_user: dict = Depends(get_current_user),
+    db: Connection = Depends(get_db),
+) -> AiFeedbackFlagOut:
+    """Allow students to report inaccurate math, poor EN/FR translation, or broken citations."""
+    ensure_reinforcement_tables(db)
+    user_id = int(current_user["id"])
+    flag_id = 1
+    with db.cursor() as cursor:
+        cursor.execute(
+            """
+            INSERT INTO ai_feedback_flags (
+                user_id, progression_id, interaction_type,
+                reason, comment, prompt_excerpt, response_excerpt, status
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, 'open')
+            """,
+            (
+                user_id,
+                payload.progression_id,
+                payload.interaction_type[:30],
+                payload.reason[:80],
+                payload.comment,
+                payload.prompt_excerpt,
+                payload.response_excerpt,
+            ),
+        )
+        flag_id = int(cursor.lastrowid or 1)
+    if hasattr(db, "commit"):
+        db.commit()
+    return AiFeedbackFlagOut(
+        id=flag_id,
+        user_id=user_id,
+        progression_id=payload.progression_id,
+        interaction_type=payload.interaction_type,
+        reason=payload.reason,
+        comment=payload.comment,
+        prompt_excerpt=payload.prompt_excerpt,
+        response_excerpt=payload.response_excerpt,
+        status="open",
+        created_at=datetime.now().isoformat(),
+    )
+
+
+@router.get("/flashcards", response_model=list[FlashcardOut])
+def list_student_flashcards(
+    due_only: bool = False,
+    current_user: dict = Depends(get_current_user),
+    db: Connection = Depends(get_db),
+) -> list[FlashcardOut]:
+    """Return mistake-driven spaced-repetition flashcards for the logged-in student."""
+    ensure_reinforcement_tables(db)
+    user_id = int(current_user["id"])
+    with db.cursor() as cursor:
+        if due_only:
+            cursor.execute(
+                """
+                SELECT * FROM student_flashcards
+                WHERE user_id = %s AND next_review_date <= CURDATE()
+                ORDER BY next_review_date ASC, mastery_level ASC
+                LIMIT 50
+                """,
+                (user_id,),
+            )
+        else:
+            cursor.execute(
+                """
+                SELECT * FROM student_flashcards
+                WHERE user_id = %s
+                ORDER BY next_review_date ASC, id DESC
+                LIMIT 50
+                """,
+                (user_id,),
+            )
+        rows = cursor.fetchall() or []
+    return [
+        FlashcardOut(
+            id=int(r["id"]),
+            progression_id=r.get("progression_id"),
+            subject_name=str(r.get("subject_name") or ""),
+            topic_title=str(r.get("topic_title") or ""),
+            front_text=str(r.get("front_text") or ""),
+            back_text=str(r.get("back_text") or ""),
+            trap_note=r.get("trap_note"),
+            mastery_level=int(r.get("mastery_level") or 0),
+            next_review_date=str(r.get("next_review_date") or date.today()),
+        )
+        for r in rows
+    ]
+
+
+@router.post("/flashcards/{card_id}/review", response_model=FlashcardOut)
+def review_student_flashcard(
+    card_id: int,
+    payload: FlashcardReviewRequest,
+    current_user: dict = Depends(get_current_user),
+    db: Connection = Depends(get_db),
+) -> FlashcardOut:
+    """Update spaced-repetition interval after a student reviews a flashcard."""
+    ensure_reinforcement_tables(db)
+    user_id = int(current_user["id"])
+    with db.cursor() as cursor:
+        cursor.execute(
+            "SELECT * FROM student_flashcards WHERE id = %s AND user_id = %s",
+            (card_id, user_id),
+        )
+        row = cursor.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Flashcard not found")
+        cur_level = int(row.get("mastery_level") or 0)
+        new_level = min(5, cur_level + 1) if payload.remembered else 0
+        interval_days = [1, 2, 4, 7, 14, 30][new_level]
+        next_date = date.today() + timedelta(days=interval_days)
+        cursor.execute(
+            """
+            UPDATE student_flashcards
+            SET mastery_level = %s, next_review_date = %s
+            WHERE id = %s AND user_id = %s
+            """,
+            (new_level, next_date, card_id, user_id),
+        )
+    if hasattr(db, "commit"):
+        db.commit()
+    return FlashcardOut(
+        id=int(row["id"]),
+        progression_id=row.get("progression_id"),
+        subject_name=str(row.get("subject_name") or ""),
+        topic_title=str(row.get("topic_title") or ""),
+        front_text=str(row.get("front_text") or ""),
+        back_text=str(row.get("back_text") or ""),
+        trap_note=row.get("trap_note"),
+        mastery_level=new_level,
+        next_review_date=str(next_date),
+    )
+
+
+@router.post("/offline-pack", response_model=OfflineTopicPackOut)
+def build_offline_topic_pack(
+    payload: AiTopicActionRequest,
+    x_app_language: Optional[str] = Header(default=None, alias="X-App-Language"),
+    current_user: dict = Depends(get_current_user),
+    db: Connection = Depends(get_db),
+    assistant: GeminiStudyAssistant = Depends(get_ai_assistant),
+) -> OfflineTopicPackOut:
+    """Bundle verified topic notes, diagrams, sources, and a practice quiz for Android offline mode."""
+    topic_ctx = _resolve_topic_context(
+        db, payload.progression_id, payload.subject_name, payload.topic_title
+    )
+    if not topic_ctx:
+        raise HTTPException(status_code=400, detail="Provide progression_id or topic_title")
+
+    summary_resp = summarize_topic(
+        payload=payload,
+        x_app_language=x_app_language,
+        current_user=current_user,
+        db=db,
+        assistant=assistant,
+    )
+    quiz_resp = generate_quiz(
+        payload=payload.model_copy(update={"num_questions": max(3, min(payload.num_questions, 6))}),
+        x_app_language=x_app_language,
+        current_user=current_user,
+        db=db,
+        assistant=assistant,
+    )
+    lang = "fr" if str(x_app_language or "").lower().startswith("fr") else "en"
+    return OfflineTopicPackOut(
+        progression_id=payload.progression_id,
+        subject_name=str(topic_ctx.get("subject_name") or payload.subject_name or ""),
+        topic_title=str(topic_ctx.get("topic_title") or payload.topic_title or ""),
+        language=lang,
+        notes_markdown=summary_resp.content,
+        sources=summary_resp.sources,
+        diagrams=summary_resp.diagrams,
+        quiz=quiz_resp.quiz or [],
+        generated_at=datetime.now().isoformat(),
+    )
 
 
 

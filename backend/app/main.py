@@ -16,7 +16,7 @@ Features:
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, FileResponse, HTMLResponse
+from fastapi.responses import JSONResponse, FileResponse, HTMLResponse, RedirectResponse
 import os
 
 from app.config import get_settings
@@ -42,12 +42,25 @@ app.add_middleware(
 )
 
 
+@app.get("/")
+def root_redirect():
+    return RedirectResponse(url="/download")
+
+
 @app.get("/apk")
 @app.get("/download/app.apk")
 def download_app_apk():
-    apk_path = os.path.abspath(r"d:\StudyProgress\mobile\build\app\outputs\flutter-apk\app-debug.apk")
-    if os.path.exists(apk_path):
-        return FileResponse(apk_path, media_type="application/vnd.android.package-archive", filename="kivora-study.apk")
+    root_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    candidates = [
+        os.path.join(root_dir, "Kivora.apk"),
+        os.path.join(root_dir, "mobile", "build", "app", "outputs", "flutter-apk", "app-release.apk"),
+        os.path.join(root_dir, "mobile", "build", "app", "outputs", "flutter-apk", "app-debug.apk"),
+    ]
+    for apk_path in candidates:
+        if os.path.exists(apk_path):
+            return FileResponse(apk_path, media_type="application/vnd.android.package-archive", filename="Kivora.apk")
+    if settings.apk_download_url.strip():
+        return RedirectResponse(url=settings.apk_download_url.strip())
     return JSONResponse(status_code=404, content={"detail": "APK not built yet"})
 
 

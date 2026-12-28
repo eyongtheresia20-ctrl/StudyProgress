@@ -16,6 +16,8 @@ import '../models/study_models.dart';
 
 import '../providers/study_provider.dart';
 
+import '../services/kivora_reinforcements.dart';
+
 import '../services/link_opener.dart';
 
 import '../services/voice_recorder.dart';
@@ -34,6 +36,8 @@ class _ChatMessage {
 
   final SimulationData? simulation;
 
+  final List<Map<String, String>> sources;
+
   final String? modelUsed;
 
   final DateTime timestamp;
@@ -46,6 +50,8 @@ class _ChatMessage {
     this.images = const [],
 
     this.simulation,
+
+    this.sources = const [],
 
     this.modelUsed,
 
@@ -102,6 +108,10 @@ class _AiTutorScreenState extends State<AiTutorScreen> {
   String? _customTopic;
 
   bool _isGeneralChat = false;
+
+  String _tutorMode = 'guided'; // 'guided' (Hint-First) | 'direct'
+
+  bool _examMode = false; // Cameroon Official Exam Mode (BEPC/Bac & GCE)
 
   bool _askLoading = false;
 
@@ -278,14 +288,13 @@ class _AiTutorScreenState extends State<AiTutorScreen> {
     final hasInitial = widget.initialProgressionId != null ||
         (widget.initialTopicTitle != null && widget.initialTopicTitle!.isNotEmpty);
 
-    if (!hasInitial && _persistedChatMessages.isNotEmpty) {
-      _chatMessages.addAll(_persistedChatMessages);
-      _selectedProgressionId = _persistedProgressionId;
-      _customSubject = _persistedSubject;
-      _customTopic = _persistedTopic;
-      _isGeneralChat = _persistedIsGeneral;
+    if (!hasInitial) {
+      // Opening AI Tutor directly ("Talk to AI Tutor"): always open clean & empty in Ask AI mode!
+      _selectedProgressionId = null;
+      _customSubject = null;
+      _customTopic = null;
+      _isGeneralChat = true;
       _mode = AiMode.ask;
-      _scrollToBottom();
     } else {
       _selectedProgressionId = widget.initialProgressionId;
       _customSubject = widget.initialSubjectName;
@@ -297,27 +306,9 @@ class _AiTutorScreenState extends State<AiTutorScreen> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _loadHistory();
 
-      if (mounted) {
-        if (!hasInitial && _persistedChatMessages.isNotEmpty) {
-          // Already restored the active conversation; stay right here!
-          return;
-        }
-
+      if (mounted && hasInitial) {
         final p = context.read<StudyProvider>();
-
         final s = AppStrings(p.languageCode);
-
-        if (_selectedProgressionId == null &&
-            (_customTopic == null || _customTopic!.isEmpty)) {
-          final topics = _combinedCurriculumTopics(p.studentHome);
-
-          if (topics.isNotEmpty) {
-            setState(() {
-              _selectedProgressionId = topics.first.id;
-            });
-          }
-        }
-
         if (_selectedProgressionId != null ||
             (_customTopic != null && _customTopic!.isNotEmpty)) {
           _runAiAction(p, s);
@@ -882,8 +873,15 @@ class _AiTutorScreenState extends State<AiTutorScreen> {
 
   Future<void> _startVoiceRecording(AppStrings s) async {
     if (!_voiceRecorder.isSupported) {
-      await _pickAudioFile();
-
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            s.isFr
+                ? 'Enregistrement vocal disponible sur Android et Web. Utilisez + pour joindre un fichier.'
+                : 'Live microphone recording is supported on Android and Web. Use + to attach a file.',
+          ),
+        ),
+      );
       return;
     }
 
@@ -1635,6 +1633,8 @@ class _AiTutorScreenState extends State<AiTutorScreen> {
 
             question: effectiveQuestion,
 
+            tutorMode: _tutorMode,
+
             mediaFiles: mediaPayload,
 
             conversationHistory: chatHistoryPayload,
@@ -1648,6 +1648,8 @@ class _AiTutorScreenState extends State<AiTutorScreen> {
             topicTitle: target.topic,
 
             question: effectiveQuestion,
+
+            tutorMode: _tutorMode,
 
             conversationHistory: chatHistoryPayload,
           );
@@ -1669,6 +1671,8 @@ class _AiTutorScreenState extends State<AiTutorScreen> {
           topicTitle: target.topic,
 
           numQuestions: 5,
+
+          examMode: _examMode,
         );
       }
 
@@ -1683,6 +1687,8 @@ class _AiTutorScreenState extends State<AiTutorScreen> {
               text: res.content,
 
               simulation: res.simulation,
+
+              sources: res.sources,
 
               modelUsed: res.modelUsed,
             ),
@@ -2254,6 +2260,99 @@ class _AiTutorScreenState extends State<AiTutorScreen> {
       }
     } else if (_mode == AiMode.quiz && !_isGeneralChat) {
       _runAiAction(provider, s);
+    }
+  }
+
+  Future<void> _openFlagAnswerDialog(
+    StudyProvider provider,
+    AppStrings s, {
+    String interactionType = 'chat',
+    required String responseExcerpt,
+  }) async {
+    final user = provider.user;
+    if (user == null) return;
+    String selectedReason = 'wrong_math';
+    final commentCtrl = TextEditingController();
+    final reasons = s.isFr
+        ? const {
+            'wrong_math': 'Erreur de calcul ou de raisonnement',
+            'bad_translation': 'Mauvaise traduction FR / EN',
+            'broken_link': 'Lien ou source incorrecte',
+            'unclear': 'Explication trop difficile',
+          }
+        : const {
+            'wrong_math': 'Wrong calculation or logic',
+            'bad_translation': 'Poor EN / FR translation',
+            'broken_link': 'Broken or wrong source link',
+            'unclear': 'Explanation is unclear',
+          };
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) => AlertDialog(
+          title: Text(
+            s.isFr ? 'Signaler cette réponse IA' : 'Report AI Answer',
+          ),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              DropdownButtonFormField<String>(
+                initialValue: selectedReason,
+                items: reasons.entries
+                    .map((e) => DropdownMenuItem(value: e.key, child: Text(e.value)))
+                    .toList(),
+                onChanged: (v) {
+                  if (v != null) setDlg(() => selectedReason = v);
+                },
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: commentCtrl,
+                maxLines: 3,
+                decoration: InputDecoration(
+                  hintText: s.isFr
+                      ? 'Détails optionnels (ex: erreur à l\'étape 2)...'
+                      : 'Optional details (e.g. sign mistake in step 2)...',
+                  border: const OutlineInputBorder(),
+                ),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: Text(s.isFr ? 'Annuler' : 'Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: Text(s.isFr ? 'Envoyer' : 'Submit'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    if (confirmed == true) {
+      await KivoraReinforcements.submitFeedbackFlag(
+        userId: user.id,
+        progressionId: _selectedProgressionId,
+        interactionType: interactionType,
+        reason: selectedReason,
+        comment: commentCtrl.text.trim(),
+        promptExcerpt: _customTopic ?? _questionCtrl.text.trim(),
+        responseExcerpt: responseExcerpt,
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            s.isFr
+                ? 'Merci ! Signalement envoyé à l\'équipe Kivora.'
+                : 'Thank you! Report sent to Kivora Admin for review.',
+          ),
+        ),
+      );
     }
   }
 
@@ -3554,10 +3653,72 @@ class _AiTutorScreenState extends State<AiTutorScreen> {
               ? _selectedProgressionId
               : (topics.isNotEmpty ? topics.first.id : null));
 
+    final isPushedRoute = Navigator.of(context).canPop();
+
     return Scaffold(
       key: _scaffoldKey,
 
-      backgroundColor: Colors.transparent,
+      backgroundColor: isPushedRoute ? const Color(0xFFF6F8FC) : Colors.transparent,
+
+      appBar: isPushedRoute
+          ? AppBar(
+              backgroundColor: Colors.white,
+              surfaceTintColor: Colors.white,
+              elevation: 0.4,
+              leading: IconButton(
+                icon: const Icon(Icons.arrow_back_rounded, color: _deepNavy),
+                onPressed: () => Navigator.of(context).maybePop(),
+              ),
+              title: Text(
+                s.askAiTutor,
+                style: const TextStyle(
+                  fontSize: 17,
+                  fontWeight: FontWeight.w800,
+                  color: _deepNavy,
+                ),
+              ),
+              actions: [
+                Padding(
+                  padding: const EdgeInsets.only(right: 12),
+                  child: Container(
+                    padding: const EdgeInsets.all(2),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFF1F5F9),
+                      borderRadius: BorderRadius.circular(20),
+                      border: Border.all(color: const Color(0xFFE2E8F0)),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: ['en', 'fr'].map((code) {
+                        final active = provider.languageCode == code;
+                        return GestureDetector(
+                          onTap: () => provider.setLanguage(code),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 4,
+                            ),
+                            decoration: BoxDecoration(
+                              color: active ? _deepNavy : Colors.transparent,
+                              borderRadius: BorderRadius.circular(16),
+                            ),
+                            child: Text(
+                              code.toUpperCase(),
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w800,
+                                color: active ? Colors.white : _deepNavy,
+                              ),
+                            ),
+                          ),
+                        );
+                      }).toList(),
+                    ),
+                  ),
+                ),
+              ],
+            )
+          : null,
 
       drawer: _buildHistoryDrawer(s),
 
@@ -3935,7 +4096,81 @@ class _AiTutorScreenState extends State<AiTutorScreen> {
               padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
 
               children: [
+                if (_mode == AiMode.ask)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 10),
+                    child: Wrap(
+                      spacing: 8,
+                      runSpacing: 6,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        ChoiceChip(
+                          avatar: const Icon(Icons.lightbulb_outline, size: 16),
+                          label: Text(
+                            s.isFr ? 'Mode Indices (Socratique)' : 'Hint-First (Guided)',
+                            style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                          ),
+                          selected: _tutorMode == 'guided',
+                          onSelected: (_) => setState(() => _tutorMode = 'guided'),
+                        ),
+                        ChoiceChip(
+                          avatar: const Icon(Icons.bolt_rounded, size: 16),
+                          label: Text(
+                            s.isFr ? 'Explication directe' : 'Direct Explain',
+                            style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                          ),
+                          selected: _tutorMode == 'direct',
+                          onSelected: (_) => setState(() => _tutorMode = 'direct'),
+                        ),
+                        if (_tutorMode == 'guided' && _chatMessages.isNotEmpty)
+                          ActionChip(
+                            avatar: const Icon(Icons.visibility_outlined, size: 15),
+                            label: Text(
+                              s.isFr ? 'Solution complète' : 'Show Full Solution',
+                              style: const TextStyle(fontSize: 11.5),
+                            ),
+                            onPressed: _loading
+                                ? null
+                                : () {
+                                    _questionCtrl.text = s.isFr
+                                        ? 'Montre la solution complète étape par étape.'
+                                        : 'Show the full step-by-step solution now.';
+                                    _runAiAction(provider, s);
+                                  },
+                          ),
+                      ],
+                    ),
+                  ),
+
                 if (_mode != AiMode.ask) ...[
+                  if (_mode == AiMode.quiz)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 10),
+                      child: Wrap(
+                        spacing: 8,
+                        children: [
+                          ChoiceChip(
+                            label: Text(
+                              s.isFr ? 'Quiz Standard' : 'Standard Quiz',
+                              style: const TextStyle(fontSize: 12),
+                            ),
+                            selected: !_examMode,
+                            onSelected: (_) => setState(() => _examMode = false),
+                          ),
+                          ChoiceChip(
+                            avatar: const Icon(Icons.school_outlined, size: 16),
+                            label: Text(
+                              s.isFr
+                                  ? 'Mode Examen (BEPC / Bac)'
+                                  : 'Cameroon Exam (GCE O/A)',
+                              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                            ),
+                            selected: _examMode,
+                            onSelected: (_) => setState(() => _examMode = true),
+                          ),
+                        ],
+                      ),
+                    ),
                   FilledButton.icon(
                     onPressed: _isCurrentModeLoading
                         ? () {}
@@ -4263,6 +4498,51 @@ class _AiTutorScreenState extends State<AiTutorScreen> {
                                     s,
                                   ),
                                 ),
+
+                              if (msg.sources.isNotEmpty)
+                                Padding(
+                                  padding: const EdgeInsets.only(top: 10),
+                                  child: Wrap(
+                                    spacing: 6,
+                                    runSpacing: 6,
+                                    children: [
+                                      for (var si = 0; si < msg.sources.length; si++)
+                                        ActionChip(
+                                          avatar: const Icon(Icons.verified_outlined, size: 14),
+                                          label: Text(
+                                            '[Source ${si + 1}] ${msg.sources[si]['source'] ?? msg.sources[si]['title'] ?? 'Ref'}',
+                                            style: const TextStyle(fontSize: 11),
+                                          ),
+                                          onPressed: () {
+                                            final u = msg.sources[si]['url'] ?? '';
+                                            if (u.startsWith('http')) {
+                                              openExternalUrl(u);
+                                            }
+                                          },
+                                        ),
+                                    ],
+                                  ),
+                                ),
+
+                              Align(
+                                alignment: Alignment.centerRight,
+                                child: TextButton.icon(
+                                  style: TextButton.styleFrom(
+                                    visualDensity: VisualDensity.compact,
+                                    foregroundColor: const Color(0xFF64748B),
+                                  ),
+                                  onPressed: () => _openFlagAnswerDialog(
+                                    provider,
+                                    s,
+                                    responseExcerpt: msg.text,
+                                  ),
+                                  icon: const Icon(Icons.flag_outlined, size: 14),
+                                  label: Text(
+                                    s.isFr ? 'Signaler' : 'Flag',
+                                    style: const TextStyle(fontSize: 11.5),
+                                  ),
+                                ),
+                              ),
                             ],
                           ),
                         ),
@@ -4452,6 +4732,19 @@ class _AiTutorScreenState extends State<AiTutorScreen> {
                               runSpacing: 6,
 
                               children: [
+                                ActionChip(
+                                  avatar: const Icon(Icons.flag_outlined, size: 15),
+                                  label: Text(
+                                    s.isFr ? 'Signaler' : 'Flag',
+                                    style: const TextStyle(fontSize: 12),
+                                  ),
+                                  onPressed: () => _openFlagAnswerDialog(
+                                    provider,
+                                    s,
+                                    interactionType: 'summary',
+                                    responseExcerpt: _summaryOutput ?? '',
+                                  ),
+                                ),
                                 if (_summarySources.isNotEmpty)
                                   Chip(
                                     avatar: const Icon(

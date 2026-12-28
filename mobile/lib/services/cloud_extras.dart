@@ -10,6 +10,10 @@ import 'package:http/http.dart' as http;
 
 import '../models/study_models.dart';
 
+import 'curriculum_container_service.dart';
+
+import 'kivora_reinforcements.dart';
+
 import 'supabase_cloud_service.dart';
 
 /// Everything the admin and the AI tutor need, talking ONLY to Supabase
@@ -32,6 +36,45 @@ class CloudExtras {
   final SupabaseCloudService _cloud = SupabaseCloudService();
 
   static final Map<int, Map<String, String>> _ctxCache = {};
+  static final Map<String, AiResponse> _summaryMemCache = {};
+
+  static ({String examLabel, String examShort, String paperHint})
+      _examStandardForClass(String? className, bool fr) {
+    final cl = (className ?? '').toLowerCase();
+    if (fr) {
+      if (cl.contains('term') || cl.contains('tle')) {
+        return (
+          examLabel: 'Baccalauréat (BAC) Cameroun — OBC / MINESEC',
+          examShort: 'Baccalauréat (BAC)',
+          paperHint: 'Épreuve officielle du Baccalauréat Cameroun (OBC)',
+        );
+      }
+      if (cl.contains('prem') || cl.contains('1er') || cl.contains('1èr') || cl.contains('sec') || cl.contains('2nd')) {
+        return (
+          examLabel: 'Probatoire Cameroun — OBC / MINESEC',
+          examShort: 'Probatoire',
+          paperHint: 'Épreuve officielle du Probatoire Cameroun (OBC)',
+        );
+      }
+      return (
+        examLabel: 'BEPC Cameroun — OBC / MINESEC',
+        examShort: 'BEPC',
+        paperHint: 'Épreuve officielle du BEPC Cameroun (OBC)',
+      );
+    }
+    if (cl.contains('sixth') || cl.contains('lower 6') || cl.contains('upper 6') || cl.contains('l6') || cl.contains('u6')) {
+      return (
+        examLabel: 'Cameroon GCE Advanced Level (A-Level) — GCE Board',
+        examShort: 'Cameroon GCE A-Level',
+        paperHint: 'Cameroon GCE Advanced Level Paper 2 / Paper 3',
+      );
+    }
+    return (
+      examLabel: 'Cameroon GCE Ordinary Level (O-Level) — GCE Board',
+      examShort: 'Cameroon GCE O-Level',
+      paperHint: 'Cameroon GCE Ordinary Level Paper 2',
+    );
+  }
 
   Map<String, String> get _h => {
     'apikey': _key,
@@ -327,42 +370,15 @@ class CloudExtras {
 
     final students = await _usersWithProfile(role: 'student', limit: 60);
 
-    final progs = await _list('/official_progressions', {
-      'order': 'id.desc',
-      'limit': '40',
-    });
-
-    final logs = await _list('/uploaded_folder_logs', {
-      'order': 'id.desc',
-      'limit': '400',
-    });
-
-    final folders = <String, Map<String, dynamic>>{};
-
-    for (final l in logs) {
-      final name = l['folder_name'] as String? ?? '';
-
-      final f = folders.putIfAbsent(
-        name,
-        () => {
-          'folder_name': name,
-
-          'files_count': 0,
-
-          'topics_added': 0,
-
-          'last_uploaded_at': l['created_at'] ?? '',
-        },
-      );
-
-      f['files_count'] =
-          (f['files_count'] as int) +
-          ((l['files_count'] as num?)?.toInt() ?? 0);
-
-      f['topics_added'] =
-          (f['topics_added'] as int) +
-          ((l['topics_added'] as num?)?.toInt() ?? 0);
-    }
+    // Read programs, folders, and topic counts from Curriculum Container (NOT DB tables!)
+    final manifest =
+        await CurriculumContainerService.loadManifest(forceRefresh: true);
+    final sampleTopics =
+        await CurriculumContainerService.loadRecentSampleTopics(limit: 40);
+    final totalTopics = (manifest['total_topics'] as num?)?.toInt() ?? 0;
+    final rawFolders = ((manifest['folders'] as List?) ?? [])
+        .map((e) => Map<String, dynamic>.from(e as Map))
+        .toList();
 
     return AdminDashboardData(
       admin: admin,
@@ -373,20 +389,17 @@ class CloudExtras {
 
       studentsCount: await _count('users', {'role': 'eq.student'}),
 
-      progressionsCount: await _count('official_progressions'),
+      progressionsCount: totalTopics,
 
-      programTopicsCount: await _count('program_topics'),
+      programTopicsCount: rawFolders.length,
 
       recentStudents: students,
 
-      progressions: progs
-          .map(
-            (e) =>
-                _prog(e as Map<String, dynamic>, subs: names.$1, cls: names.$2),
-          )
+      progressions: sampleTopics
+          .map((e) => _prog(e, subs: names.$1, cls: names.$2))
           .toList(),
 
-      uploadedFolders: folders.values.take(25).toList(),
+      uploadedFolders: rawFolders.take(25).toList(),
     );
   }
 
@@ -527,58 +540,57 @@ class CloudExtras {
       throw Exception('Cette classe n\'appartient pas au sous-système choisi.');
     }
 
-    final r = await http.post(
-      _u('/official_progressions'),
-
-      headers: _h,
-
-      body: jsonEncode({
-        'subsystem_id': subsystemId,
-
-        'class_id': classId,
-
-        'subject_name': subjectName.trim(),
-
-        'topic_title': topicTitle.trim(),
-
-        'subtopics': subtopics,
-
-        'week_number': weekNumber,
-
-        'start_date': _iso(s),
-
-        'end_date': _iso(e),
-
-        'study_days': studyDays,
-
-        'created_by': adminId,
-      }),
+    final names = await _names();
+    final created = await CurriculumContainerService.addSingleTopic(
+      subsystemId: subsystemId,
+      subsystemName: names.$1[subsystemId] ?? '',
+      classId: classId,
+      className: names.$2[classId] ?? '',
+      subjectName: subjectName.trim(),
+      topicTitle: topicTitle.trim(),
+      subtopics: subtopics,
+      weekNumber: weekNumber,
+      startDate: _iso(s),
+      endDate: _iso(e),
+      studyDays: studyDays,
     );
 
-    if (r.statusCode >= 300) throw Exception('Création impossible: ${r.body}');
+    return _prog(created, subs: names.$1, cls: names.$2);
+  }
 
-    return _prog((jsonDecode(r.body) as List).first as Map<String, dynamic>);
+  Future<OfficialProgression?> updateOfficialProgression({
+    required int id,
+    required int classId,
+    String? subjectName,
+    String? topicTitle,
+    String? subtopics,
+    int? weekNumber,
+    String? startDate,
+    String? endDate,
+    String? studyDays,
+  }) async {
+    final names = await _names();
+    final updated = await CurriculumContainerService.updateTopic(
+      topicId: id,
+      classId: classId,
+      subjectName: subjectName,
+      topicTitle: topicTitle,
+      subtopics: subtopics,
+      weekNumber: weekNumber,
+      startDate: startDate,
+      endDate: endDate,
+      studyDays: studyDays,
+    );
+    if (updated == null) return null;
+    return _prog(updated, subs: names.$1, cls: names.$2);
   }
 
   Future<void> deleteOfficialProgression(int id) async {
-    final r = await http.delete(
-      _u('/official_progressions', {'id': 'eq.$id'}),
-      headers: _h,
-    );
-
-    if (r.statusCode >= 300)
-      throw Exception('Suppression impossible: ${r.body}');
+    await CurriculumContainerService.deleteTopic(id);
   }
 
   Future<void> deleteUploadedFolder(String folderName) async {
-    final r = await http.delete(
-      _u('/uploaded_folder_logs', {'folder_name': 'eq.${folderName.trim()}'}),
-
-      headers: _h,
-    );
-
-    if (r.statusCode >= 300)
-      throw Exception('Suppression impossible: ${r.body}');
+    await CurriculumContainerService.deleteFolder(folderName.trim());
   }
 
   String programTemplate() =>
@@ -1211,6 +1223,8 @@ class CloudExtras {
           final days = _f(r, ['studydays', 'days', 'jours']);
 
           progRows.add({
+            'folder_name': folder,
+
             'subsystem_id': subId,
 
             'class_id': clsId,
@@ -1221,7 +1235,7 @@ class CloudExtras {
 
             'topic_title': topic.length > 195 ? topic.substring(0, 195) : topic,
 
-            'subtopics': subtopics.isEmpty ? null : subtopics,
+            'subtopics': subtopics.isEmpty ? '' : subtopics,
 
             'week_number': week,
 
@@ -1232,11 +1246,12 @@ class CloudExtras {
             'study_days': days.isEmpty
                 ? 'Mon - Wed'
                 : (days.length > 58 ? days.substring(0, 58) : days),
-
-            'created_by': adminId,
           });
         } else {
+          final today = DateTime.now();
           topicRows.add({
+            'folder_name': folder,
+
             'subsystem_id': subId,
 
             'class_id': clsId,
@@ -1247,9 +1262,15 @@ class CloudExtras {
 
             'topic_title': topic.length > 195 ? topic.substring(0, 195) : topic,
 
-            'subtopics': subtopics.isEmpty ? null : subtopics,
+            'subtopics': subtopics.isEmpty ? '' : subtopics,
 
-            'created_by': adminId,
+            'week_number': 1,
+
+            'start_date': _iso(today),
+
+            'end_date': _iso(today.add(const Duration(days: 6))),
+
+            'study_days': 'Mon - Fri',
           });
         }
 
@@ -1257,67 +1278,34 @@ class CloudExtras {
       }
     }
 
-    Future<int> bulk(String table, List<Map<String, dynamic>> rows) async {
-      var ok = 0;
-
-      for (var i = 0; i < rows.length; i += 400) {
-        final chunk = rows.sublist(
-          i,
-          i + 400 > rows.length ? rows.length : i + 400,
-        );
-
-        final r = await http.post(
-          _u('/$table'),
-
-          headers: {..._h, 'Prefer': 'return=minimal'},
-          body: jsonEncode(chunk),
-        );
-
-        if (r.statusCode >= 300) {
-          skipped += chunk.length;
-
-          errors.add('$table: ${r.body}');
-        } else {
-          ok += chunk.length;
-        }
-      }
-
-      return ok;
+    // Store ALL uploaded programs & progressions in the Curriculum Container (NOT DB tables!)
+    final names = await _names();
+    final rowsByFolder = <String, List<Map<String, dynamic>>>{};
+    for (final r in [...progRows, ...topicRows]) {
+      final fName = (r['folder_name'] ?? 'Uploaded Curriculum').toString();
+      rowsByFolder.putIfAbsent(fName, () => []).add(r);
     }
 
-    final progIns = await bulk('official_progressions', progRows);
-
-    final topicIns = await bulk('program_topics', topicRows);
-
-    if (perFolderFiles.isNotEmpty) {
-      await http.post(
-        _u('/uploaded_folder_logs'),
-
-        headers: {..._h, 'Prefer': 'return=minimal'},
-
-        body: jsonEncode([
-          for (final e in perFolderFiles.entries)
-            {
-              'folder_name': e.key,
-
-              'files_count': e.value,
-
-              'topics_added': perFolderTopics[e.key] ?? 0,
-
-              'uploaded_by': adminId,
-            },
-        ]),
+    var totalStored = 0;
+    for (final entry in rowsByFolder.entries) {
+      await CurriculumContainerService.upsertFolderTopics(
+        folderName: entry.key,
+        filesCount: perFolderFiles[entry.key] ?? 1,
+        items: entry.value,
+        subsystemNames: names.$1,
+        classNames: names.$2,
       );
+      totalStored += entry.value.length;
     }
 
     return {
-      'inserted_count': progIns + topicIns,
+      'inserted_count': totalStored,
 
       'skipped_count': skipped,
 
-      'programs_inserted': topicIns,
+      'programs_inserted': topicRows.length,
 
-      'progressions_inserted': progIns,
+      'progressions_inserted': progRows.length,
 
       'errors': errors.take(15).toList(),
     };
@@ -1334,7 +1322,16 @@ class CloudExtras {
     bool json = false,
     String? system,
     List<Map<String, dynamic>>? fullContents,
+    int? maxOutputTokens,
+    double? temperature,
+    bool preferFullModel = false,
   }) async {
+    final genCfg = <String, dynamic>{
+      if (json) 'responseMimeType': 'application/json',
+      if (maxOutputTokens != null) 'maxOutputTokens': maxOutputTokens,
+      if (temperature != null) 'temperature': temperature,
+    };
+
     final body = jsonEncode({
       'contents': fullContents ?? [
         {'role': 'user', 'parts': parts},
@@ -1347,17 +1344,22 @@ class CloudExtras {
           ],
         },
 
-      if (json) 'generationConfig': {'responseMimeType': 'application/json'},
+      if (genCfg.isNotEmpty) 'generationConfig': genCfg,
     });
 
     Object? last;
 
-    const candidateModels = [
-      'gemini-flash-lite-latest',
-      'gemini-3.5-flash',
-      'gemini-3.5-flash-lite',
-      'gemini-3.1-flash-lite',
-    ];
+    final candidateModels = preferFullModel
+        ? const [
+            'gemini-flash-lite-latest',
+            'gemini-3.1-flash-lite',
+            'gemini-flash-latest',
+          ]
+        : const [
+            'gemini-flash-lite-latest',
+            'gemini-3.1-flash-lite',
+            'gemini-3.5-flash-lite',
+          ];
 
     for (final model in candidateModels) {
       try {
@@ -1828,10 +1830,40 @@ Must-memorize revision points:
     return out;
   }
 
-  String _system(Map<String, String> c, String lang, {bool hasHistory = false}) {
+  String _system(
+    Map<String, String> c,
+    String lang, {
+    bool hasHistory = false,
+    String tutorMode = 'direct',
+  }) {
     final fr = lang == 'fr';
     final name = (c['name'] ?? '').trim().split(' ').first;
     final displayName = name.isNotEmpty ? name : (fr ? "l'élève" : 'Student');
+    final isGuided = tutorMode == 'guided';
+
+    final guidedRule = isGuided
+        ? (fr
+            ? '''\nRÈGLE SOCRATIQUE (MODE INDICES D'ABORD) :
+Tu aides un élève du secondaire à apprendre par lui-même — NE DONNE PAS directement la réponse finale d'un devoir à recopier.
+Quand l'élève envoie un exercice ou une photo d'exercice SANS sa propre tentative (et sans demander explicitement « montre la solution complète ») :
+1) Donne l'**Indice 1 (Notion & Formule clé)**,
+2) Montre uniquement la **Première étape de mise en équation**,
+3) Invite l'élève à proposer la suite (par écrit ou en photo).
+Si l'élève a déjà écrit/photographié sa tentative, corrige chaque ligne, félicite ce qui est juste, explique clairement l'erreur et guide la correction.
+Pour une simple question de cours (« Qu'est-ce que... ? ») ou s'il demande explicitement la solution complète, donne l'explication complète étape par étape.'''
+            : '''\nSOCRATIC HINT-FIRST RULE (GUIDED MODE):
+You are helping a secondary student learn independently — do NOT hand over final homework answers to copy blindly.
+When the student sends a homework exercise or exercise photo WITHOUT showing their own attempt (and did not explicitly ask "show full solution"):
+1) Give **Hint 1 (Concept & Key Formula)**,
+2) Show only the **First Setup Step**,
+3) Invite the student to try the next step (by typing or uploading a photo of their working).
+If the student already showed an attempt, check every line, praise what is correct, explain any mistake clearly, and guide the fix.
+For conceptual questions ("What is...?") or if they explicitly ask for the full solution, provide the complete step-by-step explanation.''')
+        : '';
+
+    final citationRule = fr
+        ? '\nRÈGLE DE CITATION FIABLE : Quand des SOURCES ÉDUCATIVES VÉRIFIÉES (RAG) sont fournies, appuie-toi sur elles et cite [Source 1], [Source 2]. N\'invente JAMAIS un lien, un manuel ou un numéro de page.'
+        : '\nVERIFIED CITATION RULE: When VERIFIED EDUCATIONAL SOURCES (RAG) are provided, ground your answer in them and cite [Source 1], [Source 2]. NEVER invent a URL, textbook title, or page number.';
 
     final strictLanguageRule = fr
         ? '''RÈGLE ABSOLUE ET INVIOLABLE DE LANGUE :
@@ -1846,12 +1878,12 @@ Even if the student's question is in French or a French document is provided, tr
     if (hasHistory) {
       return fr
           ? '''Tu es Kivora AI, un enseignant expert et précis du programme officiel camerounais (MINESEC / GCE Board).
-$strictLanguageRule
+$strictLanguageRule$guidedRule$citationRule
 RÈGLE DE CONTINUITÉ : Tu es dans un dialogue pédagogique continu avec l'élève $displayName.
 NE SALUE PAS l'élève. Ne dis JAMAIS "Bonjour" ni "Comment puis-je t'aider".
 Réponds directement, rigoureusement et clairement à la relance de l'élève en lien direct avec la question et la solution précédente.'''
           : '''You are Kivora AI, an expert and concise teacher aligned strictly with the Cameroon official syllabus (MINESEC / Cameroon GCE Board).
-$strictLanguageRule
+$strictLanguageRule$guidedRule$citationRule
 CONTINUITY RULE: You are engaged in an ongoing teaching dialogue with student $displayName.
 DO NOT greet the student. NEVER say "Hello" or "How can I help you".
 Directly, rigorously, and clearly address the student's follow-up question in the direct context of the previous steps and solution.''';
@@ -1859,13 +1891,13 @@ Directly, rigorously, and clearly address the student's follow-up question in th
 
     return fr
         ? '''Tu es Kivora AI, un enseignant expert et précis du programme officiel camerounais (MINESEC / GCE Board).
-$strictLanguageRule
+$strictLanguageRule$guidedRule$citationRule
 RÈGLE PRIMORDIALE : Sois concis, direct, pédagogique et rigoureux.
 Ne salue pas l'élève avec des formules répétitives.
 Ne raconte JAMAIS d'histoires sur Douala, Yaoundé, la météo, le football ou tes sentiments, sauf si l'élève pose expressément une question dessus.
 Fournis une explication claire, académique, rigoureuse et bien structurée étape par étape.'''
         : '''You are Kivora AI, an expert and concise teacher aligned strictly with the Cameroon official syllabus (MINESEC / Cameroon GCE Board).
-$strictLanguageRule
+$strictLanguageRule$guidedRule$citationRule
 CARDINAL RULE: Be concise, direct, pedagogical, and rigorous.
 Do not repeat empty greetings.
 Never ramble about football, cities, weather, or personal chatter unless explicitly asked.
@@ -1876,12 +1908,7 @@ Provide a clear, academic, rigorous, and well-structured step-by-step explanatio
     if (progressionId == null) return null;
 
     try {
-      final r = await _list('/official_progressions', {
-        'id': 'eq.$progressionId',
-        'select': 'subject_name,topic_title,subtopics',
-      });
-
-      return r.isEmpty ? null : r.first as Map<String, dynamic>;
+      return await CurriculumContainerService.getTopicById(progressionId);
     } catch (_) {
       return null;
     }
@@ -2531,11 +2558,36 @@ Provide a clear, academic, rigorous, and well-structured step-by-step explanatio
     String? topicTitle,
 
     String languageCode = 'en',
+    String tutorMode = 'guided',
     List<Map<String, String>>? conversationHistory,
   }) async {
-    final c = await _ctx(user);
-
     final fr = languageCode == 'fr';
+
+    final safetyHit = KivoraReinforcements.checkStudentSafety(question, isFr: fr);
+    if (safetyHit != null) {
+      Future(
+        () => KivoraReinforcements.logSafetyEvent(
+          userId: user?.id,
+          category: safetyHit.category,
+          promptExcerpt: question,
+        ),
+      );
+      return AiResponse(
+        interactionType: 'chat',
+        content: safetyHit.reply,
+        modelUsed: 'kivora-safety-guard',
+        tutorMode: tutorMode,
+        safetyFlagged: true,
+      );
+    }
+
+    // Load student profile & topic IN PARALLEL (instant when cached)
+    final ctxAndTopic = await Future.wait([
+      _ctx(user),
+      _topic(progressionId),
+    ]);
+    final c = ctxAndTopic[0] as Map<String, String>;
+    final t = ctxAndTopic[1] as Map<String, dynamic>?;
 
     final name = (c['name'] ?? '').trim().split(' ').first;
 
@@ -2556,22 +2608,29 @@ Provide a clear, academic, rigorous, and well-structured step-by-step explanatio
           ? 'Bonjour $displayName ! Comment puis-je t\'aider aujourd\'hui ?'
           : 'Hello $displayName! How can I help you today?';
 
-      await _save(user, progressionId, 'chat', question, reply);
+      Future(() => _save(user, progressionId, 'chat', question, reply));
 
       return AiResponse(
         interactionType: 'chat',
         content: reply,
         modelUsed: 'kivora-fast',
+        tutorMode: tutorMode,
       );
     }
-
-    final t = await _topic(progressionId);
 
     final tl = _topicLine(t, subjectName, topicTitle, languageCode);
 
     final topic = topicTitle ?? (t?['topic_title'] as String?) ?? '';
 
     final subject = subjectName ?? (t?['subject_name'] as String?) ?? '';
+
+    // Instant 0ms RAM RAG lookup (never blocks Gemini!)
+    final rag = KivoraReinforcements.getCachedRagNow(
+      subjectName: subject,
+      topicTitle: topic.isNotEmpty ? topic : question,
+      languageCode: languageCode,
+    );
+    final ragPrefix = rag.dossier.isEmpty ? '' : '${rag.dossier}\n\n';
 
     String text;
 
@@ -2598,7 +2657,7 @@ Provide a clear, academic, rigorous, and well-structured step-by-step explanatio
           'parts': [
             {
               'text':
-                  '$langPromptHeader${tl.isEmpty ? '' : '$tl\n\n'}${languageCode == 'fr' ? 'Question de l\'élève' : 'Student question'}:\n$question',
+                  '$langPromptHeader$ragPrefix${tl.isEmpty ? '' : '$tl\n\n'}${languageCode == 'fr' ? 'Question de l\'élève' : 'Student question'}:\n$question',
             }
           ],
         });
@@ -2607,9 +2666,16 @@ Provide a clear, academic, rigorous, and well-structured step-by-step explanatio
       text = await _gemini([
         {
           'text':
-              '$langPromptHeader${tl.isEmpty ? '' : '$tl\n\n'}${languageCode == 'fr' ? 'Question de l\'élève' : 'Student question'}:\n$question',
+              '$langPromptHeader$ragPrefix${tl.isEmpty ? '' : '$tl\n\n'}${languageCode == 'fr' ? 'Question de l\'élève' : 'Student question'}:\n$question',
         },
-      ], system: _system(c, languageCode, hasHistory: hasHistory), fullContents: contentsList);
+      ],
+          system: _system(
+            c,
+            languageCode,
+            hasHistory: hasHistory,
+            tutorMode: tutorMode,
+          ),
+          fullContents: contentsList);
     } catch (_) {
       text = _buildAcademicAnswer(
         question: question,
@@ -2661,13 +2727,16 @@ Provide a clear, academic, rigorous, and well-structured step-by-step explanatio
       text = '$text$videoSection';
     }
 
-    await _save(user, progressionId, 'chat', question, text);
+    // Save interaction in background so the reply renders instantly!
+    Future(() => _save(user, progressionId, 'chat', question, text));
 
     return AiResponse(
       interactionType: 'chat',
       content: text,
       modelUsed: _lastModel,
+      sources: rag.sources,
       simulation: sim,
+      tutorMode: tutorMode,
     );
   }
 
@@ -2714,6 +2783,7 @@ Provide a clear, academic, rigorous, and well-structured step-by-step explanatio
     String question = '',
 
     String languageCode = 'en',
+    String tutorMode = 'guided',
     List<Map<String, String>>? conversationHistory,
   }) async {
     final c = await _ctx(user);
@@ -2723,6 +2793,22 @@ Provide a clear, academic, rigorous, and well-structured step-by-step explanatio
     final tl = _topicLine(t, subjectName, topicTitle, languageCode);
 
     final fr = languageCode == 'fr';
+
+    final safetyHit = KivoraReinforcements.checkStudentSafety(question, isFr: fr);
+    if (safetyHit != null) {
+      await KivoraReinforcements.logSafetyEvent(
+        userId: user?.id,
+        category: safetyHit.category,
+        promptExcerpt: question,
+      );
+      return AiResponse(
+        interactionType: 'chat',
+        content: safetyHit.reply,
+        modelUsed: 'kivora-safety-guard',
+        tutorMode: tutorMode,
+        safetyFlagged: true,
+      );
+    }
 
     final q = question.trim().isEmpty
         ? (fr
@@ -2773,20 +2859,30 @@ Provide a clear, academic, rigorous, and well-structured step-by-step explanatio
             'data': base64.encode(f.bytes),
           },
         },
-    ], system: _system(c, languageCode, hasHistory: hasHistory), fullContents: contentsList);
+    ],
+        system: _system(
+          c,
+          languageCode,
+          hasHistory: hasHistory,
+          tutorMode: tutorMode,
+        ),
+        fullContents: contentsList);
 
-    await _save(
-      user,
-      progressionId,
-      'chat',
-      '[${mediaFiles.length} fichier(s)] $q',
-      text,
+    Future(
+      () => _save(
+        user,
+        progressionId,
+        'chat',
+        '[${mediaFiles.length} fichier(s)] $q',
+        text,
+      ),
     );
 
     return AiResponse(
       interactionType: 'chat',
       content: text,
       modelUsed: _lastModel,
+      tutorMode: tutorMode,
     );
   }
 
@@ -2801,189 +2897,221 @@ Provide a clear, academic, rigorous, and well-structured step-by-step explanatio
 
     String languageCode = 'en',
   }) async {
-    final c = await _ctx(user);
+    final fr = languageCode == 'fr';
 
-    final t = await _topic(progressionId);
+    // Load student profile & topic IN PARALLEL (instant from cache)
+    final ctxAndTopic = await Future.wait([
+      _ctx(user),
+      _topic(progressionId),
+    ]);
+    final c = ctxAndTopic[0] as Map<String, String>;
+    final t = ctxAndTopic[1] as Map<String, dynamic>?;
 
     final tl = _topicLine(t, subjectName, topicTitle, languageCode);
 
-    final fr = languageCode == 'fr';
-
     final cleanTopic =
-        topicTitle ?? t?['topic_title'] ?? (fr ? 'Leçon' : 'Lesson');
+        (topicTitle ?? t?['topic_title'] ?? (fr ? 'Leçon' : 'Lesson')).toString();
 
     final cleanSubject =
-        subjectName ?? t?['subject_name'] ?? (fr ? 'Matière' : 'Subject');
+        (subjectName ?? t?['subject_name'] ?? (fr ? 'Matière' : 'Subject')).toString();
+
+    final className = c['class'] ?? '';
+    final exam = _examStandardForClass(className, fr);
+
+    // Instant 0ms memory cache hit if student already opened this chapter summary!
+    final summaryCacheKey =
+        '${className.toLowerCase()}|${cleanSubject.toLowerCase()}|${cleanTopic.toLowerCase()}|$languageCode';
+    final cachedSummary = _summaryMemCache[summaryCacheKey];
+    if (cachedSummary != null) {
+      return cachedSummary;
+    }
+
+    final currentYear = DateTime.now().year;
+    final subtopicsNote = (t?['subtopics'] ?? '').toString().trim();
+
+    final textbookSystem = fr
+        ? '''Tu es un inspecteur pédagogique principal et auteur de manuels officiels du MINESEC / OBC Cameroun (${exam.examLabel}).
+RÈGLE ABSOLUE DE LANGUE : Rédige L'INTÉGRALITÉ du cours en français académique fluide, riche et rigoureux. AUCUN mot en anglais.
+RÈGLE DE COMPLÉTUDE (TRÈS IMPORTANT) : Ne produis JAMAIS un résumé superficiel ni une simple liste de puces ! Écris un VÉRITABLE COURS COMPLET DE MANUEL SCOLAIRE que l'élève peut étudier seul pour obtenir une excellente note à l'examen officiel (${exam.examShort}) : développe pleinement chaque notion avec des paragraphes explicatifs clairs, des exemples concrets du Cameroun, un tableau comparatif Markdown, toutes les formules avec unités SI (en notation claire sans LaTeX brut : x², √, ±, ×, ÷, Δ, π), 3 exercices entièrement résolus étape par étape, et une véritable épreuve officielle (2020–$currentYear) avec corrigé et barème complet.'''
+        : '''You are a Chief Examiner and Senior Textbook Author for the Cameroon GCE Board (${exam.examLabel}).
+STRICT LANGUAGE RULE: Write the ENTIRE lesson in clear, rigorous, academic English.
+COMPLETENESS RULE (CRITICAL): NEVER produce a brief outline, shallow summary, or stub bullet points! Write a COMPLETE, PUBLICATION-GRADE TEXTBOOK CHAPTER NOTE that a student can study from start to finish to score an A grade in the ${exam.examShort}. Fully explain every concept in rich, easy-to-understand paragraphs, include concrete Cameroon real-world examples, a structured Markdown comparison table, every formula with SI units and symbol meanings (in clean readable notation without raw LaTeX: x², √, ±, ×, ÷, Δ, π), 3 progressive worked examples with every step shown, and a complete multi-part 2020–$currentYear Cameroon GCE past examination question with full marking scheme.''';
 
     final prompt = fr
         ? '''
-
 $tl
+${subtopicsNote.isNotEmpty ? 'Sous-thèmes officiels à couvrir intégralement : $subtopicsNote\n' : ''}
+Rédige un COURS COMPLET DE MANUEL SCOLAIRE (environ 1 600 à 2 400 mots — détaillé, approfondi, rigoureux et parfaitement compréhensible) conforme aux exigences de **${exam.examLabel}** (Classe : ${className.isNotEmpty ? className : 'Secondaire'}) sur le chapitre : **"$cleanTopic"** en **"$cleanSubject"**.
 
+Respecte intégralement ces 8 sections sans rien abréger :
 
+# COURS COMPLET (${exam.examShort}) : $cleanTopic
+**Matière :** $cleanSubject | **Classe :** ${className.isNotEmpty ? className : 'Secondaire'} | **Standard :** ${exam.examLabel}
 
-Rédige un COURS MAGISTRAL COMPLET ET APPROFONDI (pas un simple résumé court) pour ce sujet officiel : "$cleanTopic" en "$cleanSubject".
+## 1. Mise en situation réelle (Cameroun) & Objectifs d'examen (${exam.examShort})
+- Explique concrètement l'utilité de ce chapitre dans la vie réelle au Cameroun (économie, sciences, société, environnement).
+- Liste précisément les compétences officielles exigées au ${exam.examShort}.
 
+## 2. Définitions officielles & Vocabulaire fondamental
+- Donne des définitions complètes, rigoureuses et rédigées exactement comme les correcteurs de l'OBC attribuent la totalité des points, avec les mots-clés en **gras**.
 
+## 3. Cadre théorique, Lois, Principes & Formules clés
+- Présente toutes les lois, théorèmes, règles, mécanismes ou formules clés du chapitre.
+- Pour chaque formule : écris **Formule clé :** en notation claire (sans LaTeX brut), définis chaque symbole + son unité SI, précise quand l'appliquer et démontre ou explique son sens physique/économique.
 
-Structure obligatoire du cours complet :
+## 4. Développement approfondi de tout le chapitre
+- Développe CHAQUE aspect et sous-thème du chapitre en sous-parties bien structurées (**A.**, **B.**, **C.**, **D.**) avec des paragraphes pédagogiques complets (causes, mécanismes, classifications, avantages, limites, illustrations).
+- Inclus obligatoirement au moins un **Tableau Comparatif Markdown** (`| Critère | ... | ... |`) comparant deux notions/méthodes majeures du chapitre.
 
-# COURS OFFICIEL : $cleanTopic
+## 5. Exercices d'application résolus étape par étape (3 niveaux)
+- **Exercice 1 (Application directe — Niveau Base)** : énoncé + solution détaillée ligne par ligne.
+- **Exercice 2 (Intermédiaire — Niveau Classe)** : énoncé + démarche complète + vérification.
+- **Exercice 3 (Synthèse — Niveau Examen ${exam.examShort})** : problème complet + rédaction modèle.
 
-**Matière :** $cleanSubject | **Cadre :** Programme Officiel MINESEC Cameroun
+## 6. Pièges fréquents, Conseils du correcteur & Fiche de mémorisation
+- Inclus des encadrés **Conseil de l'enseignant :** et **Attention à l'examen :** listant les erreurs qui font perdre des points à l'OBC.
+- Termine par une liste de révision rapide (les 6–8 points incontournables à retenir par cœur).
 
-
-
-## 1. Introduction & Objectifs de la leçon
-
-(Compétences visées et cadre du curriculum officiel camerounais).
-
-
-
-## 2. Définitions complètes & Vocabulaire clé
-
-(Toutes les définitions académiques indispensables avec explications exhaustives).
-
-
-
-## 3. Cadre théorique, Lois, Règles et Formules
-
-(Présentation complète des principes, formules mathématiques/scientifiques ou règles juridiques/économiques avec leurs démonstrations et signification de chaque variable).
-
-
-
-## 4. Développement approfondi du cours
-
-(Explications détaillées de chaque aspect du chapitre, parties structurées A, B, C sans rien tronquer).
-
-
-
-## 5. Applications concrètes & Exercices d'application résolus
-
-(Exemples types d'examen résolus étape par étape avec la méthode détaillée).
-
-
-
-## 6. Pièges fréquents & Erreurs à éviter aux examens officiels
-
-(Conseils méthodologiques pour obtenir la note maximale aux examens).
-
-
-
-## 7. Synthèse essentielle
-
-(Les points fondamentaux à mémoriser pour l'épreuve).
-
+## 7. Sujet d'Examen Officiel (${exam.examShort} Cameroun, Session 2020–$currentYear)
+OBLIGATOIRE À LA FIN DU CHAPITRE :
+- Propose une **épreuve structurée complète** du **${exam.examShort} Cameroun** sur **"$cleanTopic"** en **"$cleanSubject"**, datée d'une session entre **2020 et $currentYear** (ex. : *${exam.examShort} Cameroun — Session Juin 2023*), avec un barème total clair (ex. : **[10 points]**) réparti en sous-questions numérotées `1.`, `2.`, `3.`, `4.`.
+- Fournis immédiatement après le **Corrigé Type Officiel & Barème Détaillé (OBC)** indiquant pour chaque question la réponse modèle complète et exactement où chaque point est attribué (définition, formule, application numérique, unité SI, analyse, conclusion).
+- Si l'énoncé suit fidèlement le format et les questions récurrentes des sessions 2020–$currentYear plutôt qu'une copie scannée mot à mot, précise-le en une courte note transparente.
 '''
         : '''
-
 $tl
+${subtopicsNote.isNotEmpty ? 'Official syllabus subtopics that MUST ALL be thoroughly covered: $subtopicsNote\n' : ''}
+Write a COMPLETE, TEXTBOOK-GRADE LESSON NOTE (approximately 1,600–2,400 words — thorough, deep, crystal-clear, and completely self-contained) aligned strictly to **${exam.examLabel}** standards (Class: ${className.isNotEmpty ? className : 'Secondary'}) for the chapter: **"$cleanTopic"** in **"$cleanSubject"**.
 
+Cover ALL 7 sections below thoroughly without shortening or skipping anything:
 
+# COMPLETE OFFICIAL NOTES (${exam.examShort}): $cleanTopic
+**Subject:** $cleanSubject | **Class:** ${className.isNotEmpty ? className : 'Secondary'} | **Standard:** ${exam.examLabel}
 
-Write a COMPREHENSIVE AND IN-DEPTH OFFICIAL LESSON NOTE (not a brief summary) for this syllabus topic: "$cleanTopic" in "$cleanSubject".
+## 1. Real-World Context (Cameroon) & ${exam.examShort} Syllabus Objectives
+- Introduce the chapter clearly with a concrete real-life Cameroon context so the student immediately sees why it matters.
+- State the exact learning outcomes and skills tested by the Cameroon GCE Board.
 
+## 2. GCE-Standard Definitions & Core Terminology
+- Define every essential term rigorously the exact way GCE Board examiners award full Knowledge (K) marks, highlighting key mark-earning phrases in **bold**.
 
+## 3. Theoretical Framework, Laws, Principles & Key Formulas
+- Present all governing laws, theories, mechanisms, rules, or equations for the chapter.
+- For every formula: use a **Key Formula:** line in clean Unicode notation (NO raw LaTeX), explain what every symbol means with SI units, state conditions/assumptions, and walk through derivations or intuition clearly.
 
-Mandatory complete structure:
+## 4. Comprehensive Deep-Dive Chapter Breakdown
+- Teach EVERY subtopic in rich, well-organized subsections (**A.**, **B.**, **C.**, **D.**) using clear explanatory paragraphs (types, classifications, mechanisms, causes/effects, advantages vs disadvantages, diagrams described clearly in text).
+- Include at least one clean **Markdown Comparison Table** (`| Feature / Criterion | ... | ... |`) contrasting two major concepts, methods, or categories in the chapter.
 
-# OFFICIAL LESSON: $cleanTopic
+## 5. Progressive Worked Examples (3 Complete Model Solutions)
+- **Example 1 (Foundation — Concept Check)**: Question + clear step-by-step working.
+- **Example 2 (Standard — Class Application)**: Question + every calculation/reasoning step + unit/logic check.
+- **Example 3 (Advanced — ${exam.examShort} Exam Standard)**: Full structured problem + model exam-style answer.
 
-**Subject:** $cleanSubject | **Framework:** Cameroon Official Syllabus (MINESEC / GCE Board)
+## 6. Examiner Tips, Common Pitfalls & Master Revision Checklist
+- Include **Teacher Tip:** and **Exam Watch-Out:** lines explaining the exact errors that cost Cameroon GCE candidates marks.
+- End with a crisp 6–8 bullet **Master Revision Checklist** of facts, formulas, and arguments to memorize.
 
-
-
-## 1. Introduction & Lesson Objectives
-
-(Formal statement of core learning outcomes aligned with the official examination syllabus).
-
-
-
-## 2. Comprehensive Terminology & Core Definitions
-
-(Complete, detailed academic definitions of all technical terms).
-
-
-
-## 3. Theoretical Framework, Laws, Rules & Formulas
-
-(Exhaustive presentation of scientific/mathematical formulas, economic/legal rules, or governing principles with units and derivations).
-
-
-
-## 4. In-Depth Step-by-Step Lesson Development
-
-(Detailed, thorough academic breakdown divided into structured subsections A, B, C without leaving out any key concept).
-
-
-
-## 5. Step-by-Step Worked Applications & Model Problem Solutions
-
-(Typical exam-style questions with detailed, fully annotated step-by-step working and solutions).
-
-
-
-## 6. Common Examination Pitfalls & Mistakes to Avoid (Cameroon GCE / Official Exams)
-
-(Crucial examiner tips to secure maximum marks).
-
-
-
-## 7. Key Takeaways Summary
-
-(The master principles to memorize for test success).
-
+## 7. Official Past Examination Question (${exam.examShort}, 2020–$currentYear)
+MANDATORY AT THE END OF EVERY CHAPTER:
+- Present a complete, realistic **${exam.paperHint}** examination question specifically testing **"$cleanTopic"** in **"$cleanSubject"**, labelled with an examination session year between **2020 and $currentYear** (e.g., *${exam.examShort} — Paper 2, June 2023*), total marks (e.g., **[15 marks]**), and structured sub-parts `(a)`, `(b)`, `(c)`, `(d)` with individual mark allocations.
+- Immediately below, provide the complete **Official Marking Scheme & Full Model Answer**, explicitly showing where each Method (M), Accuracy (A), Knowledge (K), and Evaluation (E) mark is awarded.
+- If the question is faithfully modeled on recurring 2020–$currentYear Cameroon GCE Board examination questions rather than a verbatim scanned archive, note that transparently in one short line.
 ''';
 
-    String text;
+    String text = '';
+    List<Map<String, String>> fastSources = [];
 
-    try {
-      text = await _gemini([
-        {'text': prompt},
-      ], system: _system(c, languageCode));
+    // Run Gemini (full high-quality Flash model, 8192 tokens) AND fast Wikipedia lookup IN PARALLEL!
+    final parallel = await Future.wait([
+      _gemini(
+        [
+          {'text': prompt},
+        ],
+        system: textbookSystem,
+        maxOutputTokens: 8192,
+        temperature: 0.35,
+        preferFullModel: true,
+      ).catchError((_) => _buildFallbackComprehensiveCourse(
+            cleanTopic: cleanTopic,
+            cleanSubject: cleanSubject,
+            subtopics: t?['subtopics']?.toString(),
+            weekNumber: (t?['week_number'] as num?)?.toInt() ?? 1,
+            isFr: fr,
+          )),
+      KivoraReinforcements.fetchFastReferenceSources(
+        subjectName: cleanSubject,
+        topicTitle: cleanTopic,
+        languageCode: languageCode,
+      ),
+    ]);
 
-      await _save(user, progressionId, 'summary', tl, text);
-    } catch (_) {
-      text = _buildFallbackComprehensiveCourse(
-        cleanTopic: cleanTopic,
+    text = parallel[0] as String;
+    fastSources = parallel[1] as List<Map<String, String>>;
 
-        cleanSubject: cleanSubject,
+    // Save to history in background so summary appears immediately!
+    Future(() => _save(user, progressionId, 'summary', tl, text));
 
-        subtopics: t?['subtopics']?.toString(),
-
-        weekNumber: (t?['week_number'] as num?)?.toInt() ?? 1,
-
-        isFr: fr,
-      );
-    }
+    final cleanSearchPhrase = cleanTopic
+        .replaceAll(
+          RegExp(
+            r'\b(TU|WK|Week|Module|Unit|Chap(?:ter|itre)?|Lesson|Le[çc]on)\s*\d*\s*[:.)\-–—]*\s*',
+            caseSensitive: false,
+          ),
+          ' ',
+        )
+        .replaceAll(RegExp(r'[—–|•()]+'), ' ')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    final shortPhrase = cleanSearchPhrase.isNotEmpty ? cleanSearchPhrase : cleanTopic;
+    final cleanSubjLabel = cleanSubjectName(cleanSubject);
 
     final sources = <Map<String, String>>[
+      // 1. Google — Official Past Questions (2020–Present)
       {
         'title': fr
-            ? 'Épreuves & Corrigés GCE / MINESEC : $cleanTopic'
-            : 'Cameroon GCE Past Questions & Answers: $cleanTopic',
+            ? 'Sujets & Corrigés ${exam.examShort} (2020–$currentYear) : $shortPhrase'
+            : '${exam.examShort} Past Questions & Answers (2020–$currentYear): $shortPhrase',
+        'source': 'Google',
         'url':
-            'https://www.google.com/search?q=${Uri.encodeComponent('Cameroon GCE past questions answers $cleanSubject $cleanTopic')}',
+            'https://www.google.com/search?q=${Uri.encodeComponent(fr ? '${exam.examShort} Cameroun sujets corrigés 2020..$currentYear $cleanSubjLabel $shortPhrase' : 'Cameroon ${exam.examShort} past questions answers 2020..$currentYear $cleanSubjLabel $shortPhrase')}',
       },
+      // 2. Wikipedia — Direct matched article(s) or Wikipedia Reference
+      if (fastSources.isNotEmpty)
+        ...fastSources.take(2)
+      else
+        {
+          'title': fr
+              ? '$shortPhrase — Article Wikipédia'
+              : '$shortPhrase — Wikipedia Reference',
+          'source': fr ? 'Wikipédia' : 'Wikipedia',
+          'url': fr
+              ? 'https://fr.wikipedia.org/w/index.php?search=${Uri.encodeComponent('$shortPhrase $cleanSubjLabel')}'
+              : 'https://en.wikipedia.org/w/index.php?search=${Uri.encodeComponent('$shortPhrase $cleanSubjLabel')}',
+        },
+      // 3. Google — Detailed Revision Notes & Study Guides
       {
         'title': fr
-            ? 'Fiches de Cours & Révision Officielle MINESEC : $cleanTopic'
-            : 'MINESEC Syllabus Guide & Revision Notes: $cleanTopic',
+            ? 'Fiches de Cours & Notes Détaillées : $shortPhrase'
+            : 'Revision Notes & Syllabus Study Guide: $shortPhrase',
+        'source': 'Google',
         'url':
-            'https://www.google.com/search?q=${Uri.encodeComponent('MINESEC Cameroun cours fiche revision $cleanSubject $cleanTopic')}',
+            'https://www.google.com/search?q=${Uri.encodeComponent(fr ? 'cours complet fiche révision $cleanSubjLabel $shortPhrase MINESEC Cameroun' : '$cleanSubjLabel $shortPhrase revision notes GCE syllabus PDF')}',
       },
+      // 4. YouTube — Video Explanations
       {
         'title': fr
-            ? 'Exercices Résolus & Vidéos Démonstratives : $cleanTopic'
-            : 'Solved Exam Problems & Video Walkthrough: $cleanTopic',
+            ? 'Explications Vidéo du Chapitre : $shortPhrase'
+            : 'Video Explanations & Worked Walkthrough: $shortPhrase',
+        'source': 'YouTube',
         'url':
-            'https://www.youtube.com/results?search_query=${Uri.encodeComponent('$cleanSubject $cleanTopic cours exercice corrige')}',
+            'https://www.youtube.com/results?search_query=${Uri.encodeComponent('$cleanSubjLabel $shortPhrase ${fr ? "cours explication" : "explained lesson"}')}',
       },
     ];
 
     final sim = buildSimulation(cleanTopic, cleanSubject, fr);
 
-    return AiResponse(
+    final out = AiResponse(
       interactionType: 'summary',
 
       content: text,
@@ -2994,6 +3122,8 @@ Mandatory complete structure:
 
       simulation: sim,
     );
+    _summaryMemCache[summaryCacheKey] = out;
+    return out;
   }
 
   Future<AiResponse> generateQuiz({
@@ -3006,6 +3136,8 @@ Mandatory complete structure:
     String? topicTitle,
 
     int numQuestions = 5,
+
+    bool examMode = false,
 
     String languageCode = 'en',
   }) async {
@@ -3021,17 +3153,23 @@ Mandatory complete structure:
         ? '[LANGUE OBLIGATOIRE : FRANÇAIS - Toutes les questions, options de réponse, énoncés et explications doivent être STRICTEMENT et ENTIÈREMENT rédigés en français. Il est formellement interdit d\'écrire en anglais.]\n\n'
         : '[MANDATORY LANGUAGE: ENGLISH - All questions, answer options, statements, and explanations MUST BE STRICTLY AND ENTIRELY WRITTEN IN ENGLISH. It is strictly forbidden to output in French.]\n\n';
 
+    final examBlock = examMode
+        ? (fr
+            ? '\nMODE EXAMEN OFFICIEL CAMEROUNAIS (BEPC / PROBATOIRE / BACCALAURÉAT) : Génère un sujet réaliste type examen officiel MINESEC/OBC incluant des QCM + 1 question de résolution courte (question_type="short_answer", marks=4) + 1 problème structuré (question_type="essay", marks=8), avec le barème détaillé dans expected_points (ex: "Formule correcte (1 pt)", "Calcul et unité SI (2 pts)").'
+            : '\nCAMEROON OFFICIAL EXAM MODE (GCE O-LEVEL / A-LEVEL): Generate a realistic Cameroon GCE Board exam practice paper with MCQs + 1 short structured question (question_type="short_answer", marks=4) + 1 extended exam question (question_type="essay", marks=8), with explicit marking-scheme points in expected_points (e.g. "Correct formula (1 mark)", "Working & SI unit (2 marks)").')
+        : '';
+
     final prompt =
         '''
 $langPromptHeader$tl
 
-${fr ? 'Génère' : 'Generate'} $numQuestions ${fr ? 'questions de quiz sur ce chapitre, STRICTEMENT en français' : 'quiz questions on this topic, STRICTLY in English'}.
+${fr ? 'Génère' : 'Generate'} $numQuestions ${fr ? 'questions de quiz sur ce chapitre, STRICTEMENT en français' : 'quiz questions on this topic, STRICTLY in English'}.$examBlock
 
 ${fr ? 'Réponds UNIQUEMENT avec du JSON valide de la forme' : 'Reply ONLY with valid JSON of the form'}:
 
 {"intro":"${fr ? 'phrase d\'introduction courte en français' : 'short intro sentence in English'}","quiz":[{"question":"...","question_type":"mcq","options":["A","B","C","D"],"correct_index":0,"marks":1,"expected_points":[],"explanation":"..."}]}
 
-${fr ? 'Chaque question a exactement 4 options et correct_index est l\'indice (0-3) de la bonne réponse. Toutes les options doivent être rédigées en français.' : 'Every question has exactly 4 options and correct_index is the (0-3) index of the right answer. All options must be written in English.'}
+${fr ? 'Pour chaque question mcq, fournis exactement 4 options et correct_index (0-3). Pour short_answer et essay, mets options=[] et remplis expected_points.' : 'For every mcq question, provide exactly 4 options and correct_index (0-3). For short_answer and essay, set options=[] and fill expected_points.'}
 
 ''';
 
@@ -3227,6 +3365,31 @@ ${fr ? 'Réponds UNIQUEMENT en JSON' : 'Reply ONLY in JSON'}: {"score": <points 
       } catch (_) {}
     }
 
+    var flashcardsCreated = 0;
+    if (user != null) {
+      final rawWeak = ((g['weak_points'] as List?) ?? [])
+          .map((e) => e.toString())
+          .where((e) => e.trim().isNotEmpty)
+          .toList();
+      if (pct < 75 && rawWeak.isEmpty) {
+        rawWeak.add(
+          fr
+              ? 'Révision recommandée : ${topicTitle ?? t?['topic_title'] ?? 'Chapitre'} ($pct%)'
+              : 'Revision needed: ${topicTitle ?? t?['topic_title'] ?? 'Topic'} ($pct%)',
+        );
+      }
+      if (rawWeak.isNotEmpty) {
+        flashcardsCreated = await KivoraReinforcements.createFlashcardsFromMistakes(
+          userId: user.id,
+          progressionId: progressionId,
+          subjectName: (subjectName ?? t?['subject_name'] ?? '').toString(),
+          topicTitle: (topicTitle ?? t?['topic_title'] ?? '').toString(),
+          weakPoints: rawWeak,
+          isFr: fr,
+        );
+      }
+    }
+
     await _save(
       user,
       progressionId,
@@ -3245,6 +3408,8 @@ ${fr ? 'Réponds UNIQUEMENT en JSON' : 'Reply ONLY in JSON'}: {"score": <points 
       'score_summary': '$scoreTxt/$totalTxt ($pct%)',
 
       'progress_updated': updated,
+
+      'flashcards_created': flashcardsCreated,
     });
   }
 
@@ -3335,14 +3500,11 @@ $rawQuizJson
 
     if (missingIds.isNotEmpty) {
       try {
-        final tr = await _list('/official_progressions', {
-          'id': 'in.(${missingIds.join(',')})',
-          'select': 'id,subject_name,topic_title',
-        });
-
-        for (final t in tr) {
-          _historyTopicCache[(t['id'] as num).toInt()] =
-              t as Map<String, dynamic>;
+        for (final pid in missingIds.take(15)) {
+          final t = await CurriculumContainerService.getTopicById(pid);
+          if (t != null) {
+            _historyTopicCache[pid] = t;
+          }
         }
       } catch (_) {}
     }

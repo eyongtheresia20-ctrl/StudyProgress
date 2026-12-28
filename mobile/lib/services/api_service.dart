@@ -543,6 +543,28 @@ class ApiService {
     if (u == null) throw Exception('Session expirée, reconnectez-vous.');
     return _extras.backgroundDigestForUserId(u.id);
   }
+  Future<OfficialProgression?> updateOfficialProgression({
+    required int id,
+    required int classId,
+    String? subjectName,
+    String? topicTitle,
+    String? subtopics,
+    int? weekNumber,
+    String? startDate,
+    String? endDate,
+    String? studyDays,
+  }) =>
+      _extras.updateOfficialProgression(
+        id: id,
+        classId: classId,
+        subjectName: subjectName,
+        topicTitle: topicTitle,
+        subtopics: subtopics,
+        weekNumber: weekNumber,
+        startDate: startDate,
+        endDate: endDate,
+        studyDays: studyDays,
+      );
   Future<void> deleteOfficialProgression(int progressionId) =>
       _extras.deleteOfficialProgression(progressionId);
   Future<void> deleteUploadedFolder(String folderName) =>
@@ -573,6 +595,7 @@ class ApiService {
     String? subjectName,
     String? topicTitle,
     required String question,
+    String tutorMode = 'guided',
     List<Map<String, String>>? conversationHistory,
   }) {
     return _extras.askTutor(
@@ -582,6 +605,7 @@ class ApiService {
       subjectName: subjectName,
       topicTitle: topicTitle,
       languageCode: languageCode,
+      tutorMode: tutorMode,
       conversationHistory: conversationHistory,
     );
   }
@@ -590,6 +614,7 @@ class ApiService {
     String? subjectName,
     String? topicTitle,
     String question = '',
+    String tutorMode = 'guided',
     required List<({String name, List<int> bytes})> mediaFiles,
     List<Map<String, String>>? conversationHistory,
   }) {
@@ -601,6 +626,7 @@ class ApiService {
       topicTitle: topicTitle,
       question: question,
       languageCode: languageCode,
+      tutorMode: tutorMode,
       conversationHistory: conversationHistory,
     );
   }
@@ -652,6 +678,7 @@ class ApiService {
     String? subjectName,
     String? topicTitle,
     int numQuestions = 5,
+    bool examMode = false,
   }) {
     return _extras.generateQuiz(
       user: currentUser,
@@ -659,6 +686,7 @@ class ApiService {
       subjectName: subjectName,
       topicTitle: topicTitle,
       numQuestions: numQuestions,
+      examMode: examMode,
       languageCode: languageCode,
     );
   }

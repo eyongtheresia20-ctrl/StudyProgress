@@ -987,13 +987,16 @@ class _AdminHomeScreenState extends State<AdminHomeScreen> {
 
                   const SizedBox(height: 18),
 
-                  GridView.count(
-                    crossAxisCount: 2,
+                  GridView(
+                    gridDelegate:
+                        const SliverGridDelegateWithFixedCrossAxisCount(
+                      crossAxisCount: 2,
+                      mainAxisSpacing: 12,
+                      crossAxisSpacing: 12,
+                      mainAxisExtent: 128,
+                    ),
                     shrinkWrap: true,
                     physics: const NeverScrollableScrollPhysics(),
-                    mainAxisSpacing: 12,
-                    crossAxisSpacing: 12,
-                    childAspectRatio: 1.55,
                     children: [
                       _AdminGlanceCard(
                         icon: Icons.account_tree_outlined,
@@ -1045,8 +1048,8 @@ class _AdminHomeScreenState extends State<AdminHomeScreen> {
                           Expanded(
                             child: Text(
                               isFr
-                                  ? 'Programme par classe : ${dash.programTopicsCount} chapitre(s) & matière(s) prêts'
-                                  : 'Class Program Library: ${dash.programTopicsCount} subject topic(s) active',
+                                  ? 'Conteneur Programme : ${dash.programTopicsCount} dossier(s) • ${dash.progressionsCount} sujet(s) actifs (hors base de données)'
+                                  : 'Curriculum Container: ${dash.programTopicsCount} folder(s) • ${dash.progressionsCount} active topic(s) (stored outside DB)',
                               style: const TextStyle(
                                 fontSize: 13,
                                 fontWeight: FontWeight.w700,
@@ -1832,7 +1835,7 @@ class _AdminGlanceCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Container(
-      padding: const EdgeInsets.all(16),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
       decoration: BoxDecoration(
         color: Colors.white,
         borderRadius: BorderRadius.circular(16),
@@ -1841,19 +1844,28 @@ class _AdminGlanceCard extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisAlignment: MainAxisAlignment.center,
+        mainAxisSize: MainAxisSize.min,
         children: [
           Icon(icon, color: iconColor, size: 22),
-          const SizedBox(height: 8),
-          Text(
-            value,
-            style: const TextStyle(
-              fontSize: 22,
-              fontWeight: FontWeight.w800,
-              color: Color(0xFF0F172A),
+          const SizedBox(height: 6),
+          FittedBox(
+            fit: BoxFit.scaleDown,
+            alignment: Alignment.centerLeft,
+            child: Text(
+              value,
+              maxLines: 1,
+              style: const TextStyle(
+                fontSize: 22,
+                fontWeight: FontWeight.w800,
+                color: Color(0xFF0F172A),
+              ),
             ),
           ),
+          const SizedBox(height: 2),
           Text(
             label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
             style: const TextStyle(
               fontSize: 12.5,
               color: Color(0xFF64748B),

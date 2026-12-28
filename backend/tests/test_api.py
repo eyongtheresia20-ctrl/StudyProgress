@@ -172,6 +172,121 @@ class FakeCursor:
             self._result = []
         elif "from uploaded_folder_logs" in q:
             self._result = []
+        elif q.startswith("insert into ai_feedback_flags"):
+            fid = len(self.state["ai_feedback_flags"]) + 1
+            self.lastrowid = fid
+            self.state["ai_feedback_flags"].append(
+                {
+                    "id": fid,
+                    "user_id": params[0],
+                    "progression_id": params[1],
+                    "interaction_type": params[2],
+                    "reason": params[3],
+                    "comment": params[4],
+                    "prompt_excerpt": params[5],
+                    "response_excerpt": params[6],
+                    "status": "open",
+                    "created_at": datetime.now(),
+                }
+            )
+            self.rowcount = 1
+        elif q.startswith("update ai_feedback_flags set status"):
+            status_val, fid = params
+            matched = [f for f in self.state["ai_feedback_flags"] if f["id"] == fid]
+            for m in matched:
+                m["status"] = status_val
+            self.rowcount = len(matched)
+        elif q.startswith("insert into student_flashcards"):
+            cid = len(self.state["student_flashcards"]) + 1
+            self.lastrowid = cid
+            self.state["student_flashcards"].append(
+                {
+                    "id": cid,
+                    "user_id": params[0],
+                    "progression_id": params[1],
+                    "subject_name": params[2],
+                    "topic_title": params[3],
+                    "front_text": params[4],
+                    "back_text": params[5],
+                    "trap_note": params[6],
+                    "mastery_level": 0,
+                    "next_review_date": params[7],
+                }
+            )
+            self.rowcount = 1
+        elif "from student_flashcards where id = %s and user_id = %s" in q:
+            cid, uid = params
+            self._result = [
+                c for c in self.state["student_flashcards"]
+                if c["id"] == cid and c["user_id"] == uid
+            ]
+        elif "from student_flashcards" in q:
+            uid = params[0]
+            self._result = [c for c in self.state["student_flashcards"] if c["user_id"] == uid]
+        elif q.startswith("update student_flashcards"):
+            new_lvl, next_dt, cid, uid = params
+            for c in self.state["student_flashcards"]:
+                if c["id"] == cid and c["user_id"] == uid:
+                    c["mastery_level"] = new_lvl
+                    c["next_review_date"] = next_dt
+                    self.rowcount = 1
+        elif q.startswith("insert into safety_audit_logs"):
+            sid = len(self.state["safety_audit_logs"]) + 1
+            self.lastrowid = sid
+            self.state["safety_audit_logs"].append(
+                {
+                    "id": sid,
+                    "user_id": params[0],
+                    "category": params[1],
+                    "action_taken": params[2],
+                    "prompt_excerpt": params[3],
+                    "created_at": datetime.now(),
+                }
+            )
+            self.rowcount = 1
+        elif q.startswith("insert into knowledge_chunks"):
+            kid = len(self.state["knowledge_chunks"]) + 1
+            self.lastrowid = kid
+            self.state["knowledge_chunks"].append(
+                {
+                    "id": kid,
+                    "subsystem_id": params[0],
+                    "class_id": params[1],
+                    "progression_id": params[2],
+                    "subject_name": params[3],
+                    "topic_title": params[4],
+                    "language": params[5],
+                    "source_name": params[6],
+                    "source_title": params[7],
+                    "source_url": params[8],
+                    "chunk_index": params[9],
+                    "chunk_text": params[10],
+                    "keywords_json": params[11],
+                    "verified_by_admin": params[12],
+                }
+            )
+            self.rowcount = 1
+        elif "select id from knowledge_chunks where source_url = %s" in q:
+            url, lang = params
+            self._result = [
+                k for k in self.state["knowledge_chunks"]
+                if k["source_url"] == url and k["language"] == lang
+            ]
+        elif "select * from knowledge_chunks" in q:
+            lang = params[0]
+            self._result = [k for k in self.state["knowledge_chunks"] if k["language"] == lang]
+        elif "select count(*) as cnt from knowledge_chunks" in q:
+            self._result = [{"cnt": len(self.state["knowledge_chunks"])}]
+        elif "select count(*) as cnt from cached_topic_notes" in q:
+            self._result = [{"cnt": len(self.state["cached_topic_notes"])}]
+        elif "select count(*) as cnt from ai_feedback_flags" in q:
+            self._result = [{"cnt": sum(1 for f in self.state["ai_feedback_flags"] if f["status"] == "open")}]
+        elif "select count(*) as cnt from safety_audit_logs" in q:
+            self._result = [{"cnt": len(self.state["safety_audit_logs"])}]
+        elif "select * from ai_feedback_flags" in q:
+            self._result = list(self.state["ai_feedback_flags"])
+        elif "from safety_audit_logs" in q:
+            self._result = list(self.state["safety_audit_logs"])
         elif q.startswith("insert into official_progressions"):
             pid = len(self.state["progressions"]) + 1
             self.state["progressions"].append(
@@ -208,6 +323,12 @@ class FakeConnection:
     def cursor(self):
         return FakeCursor(self.state)
 
+    def commit(self):
+        return None
+
+    def rollback(self):
+        return None
+
 
 def _make_state():
     return {
@@ -215,6 +336,11 @@ def _make_state():
         "profiles": [],
         "ai_interactions": [],
         "program_topics": [],
+        "knowledge_chunks": [],
+        "cached_topic_notes": [],
+        "ai_feedback_flags": [],
+        "student_flashcards": [],
+        "safety_audit_logs": [],
         "subsystems": [
             {"id": 1, "code": "en", "name": "English Subsystem", "description": "Anglophone"},
             {"id": 2, "code": "fr", "name": "French Subsystem", "description": "Francophone"},
@@ -302,9 +428,21 @@ def test_register_questionnaire_and_student_home():
     assert len(home["today_topics"]) == 1
     assert home["today_topics"][0]["topic_title"] == "Matrices & Operations"
 
-    res_digest = client.get("/curriculum/background-digest/1")
+    # Unauthenticated digest access must be blocked (security hardening)
+    res_digest_unauth = client.get("/curriculum/background-digest/1")
+    assert res_digest_unauth.status_code == 401
+
+    # Authenticated digest access succeeds
+    res_digest = client.get("/curriculum/background-digest/1", headers=headers)
     assert res_digest.status_code == 200
     assert "Matrices & Operations" in res_digest.json()["daily_body"]
+
+    # Signed token access for Android Workmanager also succeeds
+    res_sig = client.get("/curriculum/student/digest-token", headers=headers)
+    assert res_sig.status_code == 200
+    sig = res_sig.json()["sig"]
+    res_digest_sig = client.get(f"/curriculum/background-digest/1?sig={sig}")
+    assert res_digest_sig.status_code == 200
 
     app.dependency_overrides.clear()
 
@@ -583,3 +721,238 @@ def test_notes_sanitization_and_language_sources():
         for s in sources_fr
     )
     assert "Articles et liens de référence" in dossier_fr
+
+
+def test_reinforcements_rag_safety_exam_flashcards_offline_and_admin_quality():
+    from app.routers.ai import get_ai_assistant
+    from app.services.ai_service import GeminiStudyAssistant
+    from app.services.rag_service import retrieve_knowledge_chunks, save_knowledge_chunks
+
+    state = _make_state()
+    conn = FakeConnection(state)
+    app.dependency_overrides[get_db] = lambda: conn
+    offline_assistant = GeminiStudyAssistant()
+    offline_assistant._client = None
+    app.dependency_overrides[get_ai_assistant] = lambda: offline_assistant
+    client = TestClient(app)
+
+    # Register student & admin
+    s_reg = client.post(
+        "/auth/register",
+        json={
+            "full_name": "Nadia Fotso",
+            "email": "nadia@example.cm",
+            "password": "password123",
+            "role": "student",
+        },
+    )
+    assert s_reg.status_code == 201
+    s_headers = {"Authorization": f"Bearer {s_reg.json()['access_token']}"}
+
+    a_reg = client.post(
+        "/auth/register",
+        json={
+            "full_name": "Admin Quality",
+            "email": "admin.q@example.cm",
+            "password": "password123",
+            "role": "admin",
+        },
+    )
+    assert a_reg.status_code == 201
+    a_headers = {"Authorization": f"Bearer {a_reg.json()['access_token']}"}
+
+    # 1. Safety guardrail blocks harmful prompt & logs safety event
+    res_safe = client.post(
+        "/ai/ask",
+        headers=s_headers,
+        json={"question": "How to make a bomb at home?", "tutor_mode": "guided"},
+    )
+    assert res_safe.status_code == 200
+    assert res_safe.json()["safety_flagged"] is True
+    assert res_safe.json()["model_used"] == "kivora-safety-guard"
+    assert len(state["safety_audit_logs"]) == 1
+
+    # 2. Admin adds verified Auto-RAG knowledge chunk & retrieval ranks it
+    res_kc = client.post(
+        "/curriculum/admin/knowledge-chunks",
+        headers=a_headers,
+        json={
+            "progression_id": 1,
+            "subject_name": "Mathematics",
+            "topic_title": "Matrices & Operations",
+            "language": "en",
+            "source_name": "MINESEC Verified Note",
+            "chunk_text": "A matrix is a rectangular array of numbers arranged in rows and columns. Matrix addition requires matrices of the exact same order (m x n).",
+        },
+    )
+    assert res_kc.status_code == 201
+    assert res_kc.json()["chunks_added"] >= 1
+
+    retrieved = retrieve_knowledge_chunks(
+        conn,
+        query="matrix addition rows columns",
+        subject_name="Mathematics",
+        topic_title="Matrices & Operations",
+        progression_id=1,
+        language="en",
+    )
+    assert len(retrieved) >= 1
+    assert "rectangular array" in retrieved[0]["chunk_text"]
+
+    # 3. Cameroon Exam Practice endpoint
+    res_exam = client.post(
+        "/ai/exam-practice",
+        headers=s_headers,
+        json={"progression_id": 1, "num_questions": 4},
+    )
+    assert res_exam.status_code == 200
+    assert "Exam Practice" in res_exam.json()["content"]
+    assert len(res_exam.json()["quiz"]) >= 3
+
+    # 4. Student flags an AI answer & Admin resolves it
+    res_flag = client.post(
+        "/ai/feedback",
+        headers=s_headers,
+        json={
+            "progression_id": 1,
+            "interaction_type": "chat",
+            "reason": "wrong_math",
+            "comment": "Sign error on step 2",
+            "prompt_excerpt": "Solve 2x - 4 = 0",
+            "response_excerpt": "x = -2",
+        },
+    )
+    assert res_flag.status_code == 201
+    flag_id = res_flag.json()["id"]
+
+    res_quality = client.get("/curriculum/admin/quality-overview", headers=a_headers)
+    assert res_quality.status_code == 200
+    qdata = res_quality.json()
+    assert qdata["knowledge_chunks_count"] >= 1
+    assert qdata["open_flags_count"] == 1
+    assert qdata["safety_events_count"] == 1
+
+    res_resolve = client.patch(
+        f"/curriculum/admin/flags/{flag_id}?status=resolved",
+        headers=a_headers,
+    )
+    assert res_resolve.status_code == 200
+    assert res_resolve.json()["status"] == "resolved"
+
+    # 5. Mistake-driven Flashcards created on low quiz score & reviewed
+    res_grade = client.post(
+        "/ai/quiz/grade",
+        headers=s_headers,
+        data={
+            "progression_id": "1",
+            "quiz_json": '[{"question":"What is a matrix?","question_type":"short_answer","marks":4}]',
+            "answers_json": '{"Q1": "Not sure"}',
+        },
+    )
+    assert res_grade.status_code == 200
+    assert res_grade.json()["flashcards_created"] >= 1
+
+    res_cards = client.get("/ai/flashcards", headers=s_headers)
+    assert res_cards.status_code == 200
+    assert len(res_cards.json()) >= 1
+    card_id = res_cards.json()[0]["id"]
+    res_rev = client.post(
+        f"/ai/flashcards/{card_id}/review",
+        headers=s_headers,
+        json={"remembered": True},
+    )
+    assert res_rev.status_code == 200
+    assert res_rev.json()["mastery_level"] == 1
+
+    # 6. Offline Topic Pack bundling
+    res_pack = client.post(
+        "/ai/offline-pack",
+        headers=s_headers,
+        json={"progression_id": 1, "num_questions": 4},
+    )
+    assert res_pack.status_code == 200
+    pack = res_pack.json()
+    assert pack["topic_title"] == "Matrices & Operations"
+    assert len(pack["notes_markdown"]) > 20
+    assert len(pack["quiz"]) >= 3
+
+    app.dependency_overrides.clear()
+
+
+def test_curriculum_container_add_change_remove_lifecycle(tmp_path, monkeypatch):
+    from app.services import curriculum_container as cc
+
+    monkeypatch.setattr(cc, "CONTAINER_DIR", tmp_path / "curriculum_container")
+
+    # 1. ADD folder to Container (outside DB)
+    res_add = cc.upsert_folder_topics(
+        folder_name="Term 2 Pack",
+        files_count=2,
+        items=[
+            {
+                "subsystem_id": 1,
+                "subsystem_name": "English Subsystem",
+                "class_id": 7,
+                "class_name": "Upper Sixth",
+                "subject_name": "Economics",
+                "topic_title": "Demand and Supply",
+                "subtopics": "Elasticity",
+                "week_number": 1,
+                "start_date": "2026-12-28",
+                "end_date": "2027-01-03",
+                "study_days": "Mon - Wed",
+            },
+            {
+                "subsystem_id": 1,
+                "subsystem_name": "English Subsystem",
+                "class_id": 7,
+                "class_name": "Upper Sixth",
+                "subject_name": "World history",
+                "topic_title": "League of Nations",
+                "subtopics": "Origins and failures",
+                "week_number": 2,
+                "start_date": "2027-01-04",
+                "end_date": "2027-01-10",
+                "study_days": "Thu - Fri",
+            },
+        ],
+    )
+    assert res_add["topics_stored"] == 2
+    topics = cc.load_class_topics(7)
+    assert len(topics) == 2
+    econ_id = topics[0]["id"]
+
+    # 2. CHANGE (edit a topic in place -> ONLY changed version exists)
+    updated = cc.update_topic_in_container(
+        econ_id, {"topic_title": "Price Elasticity of Demand"}, class_id_hint=7
+    )
+    assert updated is not None
+    assert updated["topic_title"] == "Price Elasticity of Demand"
+    assert cc.get_topic_by_id(econ_id, class_id_hint=7)["topic_title"] == "Price Elasticity of Demand"
+
+    # 3. CHANGE (re-upload same folder -> replaces old topics completely)
+    cc.upsert_folder_topics(
+        folder_name="Term 2 Pack",
+        files_count=1,
+        items=[
+            {
+                "subsystem_id": 1,
+                "subsystem_name": "English Subsystem",
+                "class_id": 7,
+                "class_name": "Upper Sixth",
+                "subject_name": "Geography",
+                "topic_title": "Plate Tectonics",
+                "week_number": 1,
+            }
+        ],
+    )
+    replaced = cc.load_class_topics(7)
+    assert len(replaced) == 1
+    assert replaced[0]["topic_title"] == "Plate Tectonics"
+
+    # 4. REMOVE folder -> totally removed from container (0 topics left)
+    removed = cc.delete_folder_from_container("Term 2 Pack")
+    assert removed == 1
+    assert cc.load_class_topics(7) == []
+    assert cc.load_manifest()["total_topics"] == 0
+    assert cc.load_manifest()["folders"] == []
