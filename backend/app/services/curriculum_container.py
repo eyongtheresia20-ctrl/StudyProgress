@@ -24,6 +24,7 @@ import datetime
 import gzip
 import json
 import logging
+import os
 import re
 from collections import defaultdict
 from pathlib import Path
@@ -31,7 +32,11 @@ from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
-CONTAINER_DIR = Path(__file__).resolve().parents[2] / "storage" / "curriculum_container"
+CONTAINER_DIR = (
+    Path("/tmp/kivora_curriculum_container")
+    if os.environ.get("VERCEL")
+    else Path(__file__).resolve().parents[2] / "storage" / "curriculum_container"
+)
 
 _manifest_cache: Optional[dict[str, Any]] = None
 _class_cache: dict[int, list[dict[str, Any]]] = {}
