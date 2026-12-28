@@ -79,12 +79,19 @@ def get_mongo_client() -> MongoClient:
     global _client
     if _client is None:
         settings = get_settings()
-        _client = MongoClient(
-            settings.mongodb_uri,
-            serverSelectionTimeoutMS=5000,
-            connectTimeoutMS=5000,
-            socketTimeoutMS=15000,
-        )
+        kwargs: dict[str, Any] = {
+            "serverSelectionTimeoutMS": 5000,
+            "connectTimeoutMS": 5000,
+            "socketTimeoutMS": 15000,
+        }
+        if settings.mongodb_uri.startswith("mongodb+srv://") or "tls=true" in settings.mongodb_uri.lower():
+            try:
+                import certifi
+
+                kwargs["tlsCAFile"] = certifi.where()
+            except Exception:
+                pass
+        _client = MongoClient(settings.mongodb_uri, **kwargs)
     return _client
 
 

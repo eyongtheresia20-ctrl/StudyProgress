@@ -161,7 +161,7 @@ class KivoraReinforcements {
   }) async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      final baseUrl = (prefs.getString('api_base_url') ?? 'https://kivora-api.onrender.com')
+      final baseUrl = (prefs.getString('api_base_url') ?? 'https://study-progress-five.vercel.app')
           .replaceAll(RegExp(r'/+$'), '');
       final token = prefs.getString('auth_token');
       if (token == null || token.isEmpty) return;

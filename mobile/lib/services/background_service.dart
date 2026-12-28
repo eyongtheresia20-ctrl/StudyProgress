@@ -38,7 +38,7 @@ void studyBackgroundDispatcher() {
   Workmanager().executeTask((taskName, inputData) async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      final baseUrl = prefs.getString(kPrefApiBaseUrl) ?? 'https://kivora-api.onrender.com';
+      final baseUrl = prefs.getString(kPrefApiBaseUrl) ?? 'https://study-progress-five.vercel.app';
       final token = prefs.getString('auth_token');
       if (token != null && token.isNotEmpty) {
         final data = await ApiService(baseUrl, token: token).getBackgroundDigest();

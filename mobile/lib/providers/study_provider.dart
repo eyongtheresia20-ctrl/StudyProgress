@@ -8,7 +8,7 @@ import '../services/api_service.dart';
 import '../services/background_service.dart';
 
 class StudyProvider extends ChangeNotifier {
-  static const String activePublicTunnel = 'https://kivora-api.onrender.com';
+  static const String activePublicTunnel = 'https://study-progress-five.vercel.app';
 
   static String defaultBaseUrl() => activePublicTunnel;
 
