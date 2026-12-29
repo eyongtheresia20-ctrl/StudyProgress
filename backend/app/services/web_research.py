@@ -1,517 +1,494 @@
+"""
+=============================================================================
+FILE: web_research.py
+PURPOSE: Live Multi-Source Online Web Research Engine for Kivora
+=============================================================================
+Searches and retrieves real educational content from MULTIPLE independent
+online sources in parallel before Gemini synthesizes GCE/BAC study notes:
+  1. Bing Web Search RSS (educational sites: BBC Bitesize, Britannica,
+     SaveMyExams, EconomicsHelp, LibreTexts, Alloprof, Kartable, etc.) +
+     live HTML paragraph extraction from the top distinct websites.
+  2. Wikipedia API (full article plain-text extract in EN or FR).
+  3. Wikibooks API (open textbook chapters in EN or FR).
+  4. Wikiversity API (open courseware lecture notes in EN or FR).
+
+Every retrieved source carries its exact title, domain/publisher, clickable
+URL, and real extracted text so Gemini synthesizes strictly from real online
+sources with inline citations [Source 1], [Source 2], etc.
+=============================================================================
+"""
+
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from html import unescape
+import logging
 import re
-from typing import Optional
-from urllib.parse import quote
+from typing import Any, Optional
+from urllib.parse import quote, quote_plus, urlparse
+import xml.etree.ElementTree as ET
 
 import httpx
 
-_NOTES_CACHE: dict[str, tuple[str, list[dict[str, str]]]] = {}
+logger = logging.getLogger(__name__)
 
-_API_HEADERS = {
-    "User-Agent": "KivoraStudyApp/1.0 (Educational Study Verification; mailto:support@kivora.edu)",
+_CACHE: dict[str, tuple[str, list[dict[str, str]]]] = {}
+
+_WIKI_HEADERS = {
+    "User-Agent": "KivoraStudyApp/3.0 (https://study-progress-five.vercel.app; support@kivora.edu) python-httpx/0.27",
     "Accept": "application/json",
 }
 
-_NOISE_WORDS = {
-    "the",
-    "and",
-    "for",
-    "with",
-    "from",
-    "into",
-    "that",
-    "this",
-    "lesson",
-    "lecon",
-    "chapter",
-    "chapitre",
-    "unit",
-    "module",
-    "part",
-    "topic",
-    "notion",
-    "notions",
-    "fundamental",
-    "fundamentals",
-    "basic",
-    "basics",
-    "introduction",
-    "overview",
-    "general",
-    "study",
-    "form",
-    "class",
-    "week",
-    "term",
-    "all",
-    "les",
-    "des",
-    "une",
-    "dans",
-    "pour",
-    "sur",
+_WEB_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (compatible; KivoraStudyBot/3.0; +https://study-progress-five.vercel.app)",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9,fr;q=0.8",
+}
+
+_SKIP_DOMAINS = (
+    "youtube.com",
+    "youtu.be",
+    "facebook.com",
+    "instagram.com",
+    "tiktok.com",
+    "twitter.com",
+    "x.com",
+    "pinterest.",
+    "reddit.com",
+    "quora.com",
+    "amazon.",
+    "ebay.",
+    "scribd.com",
+    "coursehero.com",
+    "chegg.com",
+    "studocu.com",
+    "slideshare.net",
+)
+
+
+def clean_topic_for_search(raw: str) -> str:
+    """Remove Cameroon syllabus numbering codes like 'TU 36:Lesson 94)' and duplicate phrases."""
+    s = re.sub(
+        r"\b(?:TU|UA|UE|WK|Week|Semaine|Module|Unit|Chap(?:ter|itre)?|Lesson|Le[cç]on|S[eé]quence)\s*\d*\s*[:\.\)\-–—]*\s*",
+        " ",
+        raw or "",
+        flags=re.IGNORECASE,
+    )
+    s = re.sub(r"\([^)]*\b(?:TU|Lesson|Wk|ID)\b[^)]*\)", " ", s, flags=re.IGNORECASE)
+    s = re.sub(r"\b(?:meaning of|definition of|introduction to|d[eé]finition de|introduction [aà]|notion de)\b", " ", s, flags=re.IGNORECASE)
+    s = re.sub(r"[—–\-:|()]+", " ", s)
+    # Deduplicate repeated words while preserving order
+    words: list[str] = []
+    seen: set[str] = set()
+    for w in s.split():
+        wl = w.lower()
+        if wl not in seen:
+            seen.add(wl)
+            words.append(w)
+    cleaned = " ".join(words).strip()
+    return cleaned or (raw or "").strip()
+
+
+_STOP_WORDS = {
+    "the", "and", "for", "with", "from", "into", "that", "this", "what", "how",
+    "meaning", "definition", "introduction", "overview", "general", "study", "notes",
+    "cameroon", "cameroun", "gce", "level", "bepc", "bac", "probatoire", "les", "des",
+    "une", "dans", "pour", "sur", "avec", "sans", "par", "aux",
 }
 
 
-def _strip_tags(raw: str) -> str:
-    return re.sub(r"\s+", " ", unescape(re.sub(r"<[^>]+>", " ", raw))).strip()
-
-
-def _clean_phrase(text: str) -> str:
-    cleaned = re.sub(
-        r"\b(?:TU|WK|Module|Unit|Chap(?:ter|itre)?|Lesson|Le[çc]on|Notion|Form|Lower\s*Sixth|Upper\s*Sixth)\s*\d*\s*[:.-]?\s*",
-        "",
-        text,
-        flags=re.I,
-    )
-    cleaned = re.sub(r"\([^)]*\b(?:TU|Lesson|Wk)\b[^)]*\)", "", cleaned, flags=re.I)
-    return cleaned.strip(" :-.|")
-
-
-def _extract_search_terms(
-    subject_name: str, topic_title: str, subtopics: Optional[str]
-) -> tuple[str, list[str], set[str]]:
-    """Derive clean academic concepts and core relevance keywords from progression titles."""
-    raw = (topic_title or "").strip()
-    parts = [p.strip() for p in re.split(r"[—–|]+|(?:\s+-\s+)", raw) if p.strip()]
-    cleaned_parts: list[str] = []
-    for part in parts:
-        # If there is a colon after a prefix like "Lesson 1: Sole Proprietorship", take the meaningful side.
-        sub_chunks = [c.strip() for c in part.split(":") if c.strip()]
-        for chunk in sub_chunks:
-            cleaned = _clean_phrase(chunk)
-            if cleaned and len(cleaned) >= 3:
-                cleaned_parts.append(cleaned)
-
-    candidates: list[str] = []
-    for item in reversed(cleaned_parts):
-        if item.lower() not in {c.lower() for c in candidates}:
-            candidates.append(item)
-
-    if subtopics:
-        for seg in re.split(r"[;,]+", subtopics):
-            sub_clean = _clean_phrase(seg)
-            if sub_clean and len(sub_clean) >= 4 and "curriculum" not in sub_clean.lower():
-                if sub_clean.lower() not in {c.lower() for c in candidates}:
-                    candidates.append(sub_clean)
-                break
-
-    primary = candidates[0] if candidates else (_clean_phrase(raw) or subject_name or "Study Topic")
-
-    keyword_pool = set()
-    for text in (primary, *candidates[:2]):
-        for tok in re.findall(r"[a-zA-ZÀ-ÿ0-9]+", text.lower()):
-            if len(tok) >= 3 and tok not in _NOISE_WORDS:
-                keyword_pool.add(tok)
-    if not keyword_pool and subject_name:
-        for tok in re.findall(r"[a-zA-ZÀ-ÿ0-9]+", subject_name.lower()):
-            if len(tok) >= 3 and tok not in _NOISE_WORDS:
-                keyword_pool.add(tok)
-
-    return primary, candidates[:3], keyword_pool
-
-
-def _relevance_score(title: str, extract: str, keywords: set[str], subject_name: str) -> int:
-    low_title = title.lower()
-    low_extract = extract[:450].lower()
-    if "(disambiguation)" in low_title or "may refer to:" in low_extract:
-        return 0
-    if not keywords:
-        return 1
-
-    title_hits = sum(1 for kw in keywords if re.search(rf"\b{re.escape(kw)}", low_title))
-    extract_hits = sum(1 for kw in keywords if re.search(rf"\b{re.escape(kw)}", low_extract))
-
-    # Reject articles where NONE of the core topic words appear in the title AND extract matches fewer than 2.
-    if title_hits == 0 and extract_hits < 2:
-        return 0
-
-    subj_words = {
-        tok for tok in re.findall(r"[a-zA-ZÀ-ÿ0-9]+", (subject_name or "").lower())
-        if len(tok) >= 4 and tok not in _NOISE_WORDS
+def _topic_keywords(topic: str, subject: str) -> set[str]:
+    kws = {
+        w.lower()
+        for w in re.findall(r"[a-zA-ZÀ-ÿ]{3,}", topic or "")
+        if w.lower() not in _STOP_WORDS
     }
-    subj_bonus = 2 if any(w in low_extract or w in low_title for w in subj_words) else 0
-    return title_hits * 5 + extract_hits * 2 + subj_bonus
+    if not kws:
+        kws = {
+            w.lower()
+            for w in re.findall(r"[a-zA-ZÀ-ÿ]{3,}", subject or "")
+            if w.lower() not in _STOP_WORDS
+        }
+    return kws
 
 
-def _fetch_mediawiki_sources(
-    base_url: str,
-    source_label: str,
-    domain_root: str,
-    query: str,
-    keywords: set[str],
-    subject_name: str,
-    limit: int = 3,
-) -> list[dict[str, str]]:
-    """Search a Wikimedia educational wiki and keep only high-relevance verified articles."""
-    results: list[tuple[int, dict[str, str]]] = []
+def _is_relevant(title: str, snippet: str, keywords: set[str]) -> bool:
+    if not keywords:
+        return True
+    hay = f"{title} {snippet[:600]}".lower()
+    hits = sum(1 for kw in keywords if re.search(rf"\b{re.escape(kw)}", hay))
+    if len(keywords) == 1:
+        return hits >= 1
+    if len(keywords) == 2:
+        return hits == 2
+    return hits >= 2
+
+
+def _domain_of(url: str) -> str:
     try:
-        resp = httpx.get(
-            base_url,
-            params={
-                "action": "query",
-                "generator": "search",
-                "gsrsearch": query,
-                "gsrlimit": str(limit),
-                "prop": "extracts|info|pageimages",
-                "explaintext": "1",
-                "exchars": "2400",
-                "inprop": "url",
-                "pithumbsize": "900",
-                "format": "json",
-            },
-            timeout=3.5,
-            follow_redirects=True,
-            headers=_API_HEADERS,
-        )
-        if resp.status_code != 200:
-            return []
-        pages = (resp.json().get("query") or {}).get("pages") or {}
-        for page in pages.values():
-            title = (page.get("title") or "").strip()
-            extract = _strip_tags(page.get("extract") or "")
-            if not title or not extract:
-                continue
-            score = _relevance_score(title, extract, keywords, subject_name)
-            if score <= 0:
-                continue
-            url = (
-                page.get("fullurl")
-                or f"https://{domain_root}/wiki/{quote(title.replace(' ', '_'))}"
-            )
-            thumb = str((page.get("thumbnail") or {}).get("source") or "").strip()
-            if any(
-                bad in thumb.lower()
-                for bad in ("commons-logo", "wikimedia", "flag_of_", "ambox", "question_book")
-            ):
-                thumb = ""
-            entry = {
-                "title": title[:140],
-                "source": source_label,
-                "url": url,
-                "snippet": extract[:2200],
-            }
-            if thumb.startswith("http"):
-                entry["image_url"] = thumb
-            results.append((score, entry))
+        host = urlparse(url).netloc.lower()
+        return host[4:] if host.startswith("www.") else host
     except Exception:
-        return []
-    results.sort(key=lambda pair: pair[0], reverse=True)
-    return [item for _, item in results]
+        return ""
 
 
-def _fetch_ddg_instant(
-    query: str, keywords: set[str], subject_name: str
+def _strip_html_to_text(raw_html: str) -> str:
+    # Remove scripts, styles, nav, header, footer, aside
+    cleaned = re.sub(
+        r"<(script|style|noscript|svg|nav|header|footer|aside|form)[^>]*>.*?</\1>",
+        " ",
+        raw_html,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    # Extract paragraph and heading text for highest signal
+    blocks = re.findall(
+        r"<(?:p|li|h1|h2|h3|td|th)[^>]*>(.*?)</(?:p|li|h1|h2|h3|td|th)>",
+        cleaned,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    parts: list[str] = []
+    for b in blocks:
+        txt = re.sub(r"<[^>]+>", " ", b)
+        txt = re.sub(r"\s+", " ", unescape(txt)).strip()
+        if len(txt) >= 35 and not any(
+            junk in txt.lower()
+            for junk in ("cookie", "privacy policy", "subscribe", "sign up", "all rights reserved", "javascript")
+        ):
+            parts.append(txt)
+        if sum(len(p) for p in parts) >= 2600:
+            break
+    if parts:
+        return "\n".join(parts)[:2600]
+    fallback = re.sub(r"<[^>]+>", " ", cleaned)
+    return re.sub(r"\s+", " ", unescape(fallback)).strip()[:1800]
+
+
+def _fetch_mediawiki_full(
+    lang: str,
+    project: str,
+    source_label: str,
+    query: str,
+    max_chars: int = 3200,
 ) -> list[dict[str, str]]:
-    """Fetch reference encyclopedia summary via DuckDuckGo Instant Answer API."""
-    sources: list[dict[str, str]] = []
+    """Search Wikipedia / Wikibooks / Wikiversity and fetch full plain-text extracts."""
+    host = f"{lang}.{project}.org"
+    api_url = f"https://{host}/w/api.php"
+    out: list[dict[str, str]] = []
     try:
-        resp = httpx.get(
-            "https://api.duckduckgo.com/",
-            params={
-                "q": query,
-                "format": "json",
-                "no_html": "1",
-                "skip_disambig": "1",
-            },
-            timeout=3.0,
+        with httpx.Client(timeout=httpx.Timeout(7.0, connect=3.5), headers=_WIKI_HEADERS, follow_redirects=True) as client:
+            sr = client.get(
+                api_url,
+                params={
+                    "action": "query",
+                    "list": "search",
+                    "srsearch": query,
+                    "srlimit": "2",
+                    "format": "json",
+                },
+            )
+            if sr.status_code != 200:
+                return []
+            hits = (sr.json().get("query") or {}).get("search") or []
+            titles = [h.get("title") for h in hits if h.get("title") and "(disambiguation)" not in str(h.get("title")).lower()]
+            if not titles:
+                return []
+
+            # Fetch full plain-text extract of the top hit (no 1200-char generator limit!)
+            top_title = str(titles[0])
+            pr = client.get(
+                api_url,
+                params={
+                    "action": "query",
+                    "titles": top_title,
+                    "prop": "extracts|info",
+                    "explaintext": "1",
+                    "exintro": "0",
+                    "inprop": "url",
+                    "format": "json",
+                },
+            )
+            if pr.status_code != 200:
+                return []
+            pages = (pr.json().get("query") or {}).get("pages") or {}
+            for page in pages.values():
+                title = str(page.get("title") or top_title).strip()
+                extract = re.sub(r"\n{3,}", "\n\n", str(page.get("extract") or "")).strip()
+                if len(extract) < 120:
+                    continue
+                url = str(page.get("fullurl") or f"https://{host}/wiki/{quote(title.replace(' ', '_'))}")
+                out.append(
+                    {
+                        "title": f"{title} · {source_label}",
+                        "source": source_label,
+                        "url": url,
+                        "snippet": extract[:max_chars],
+                    }
+                )
+    except Exception as exc:
+        logger.debug("MediaWiki %s fetch skipped: %s", source_label, exc)
+    return out
+
+
+def _fetch_bing_rss_results(query: str, max_items: int = 8) -> list[dict[str, str]]:
+    """Search the open web via Bing's official RSS search feed."""
+    results: list[dict[str, str]] = []
+    try:
+        r = httpx.get(
+            "https://www.bing.com/search",
+            params={"q": query, "format": "rss"},
+            headers=_WEB_HEADERS,
+            timeout=httpx.Timeout(6.5, connect=3.0),
             follow_redirects=True,
-            headers=_API_HEADERS,
         )
-        if resp.status_code not in (200, 202):
-            return sources
-        data = resp.json()
-        abstract = _strip_tags(data.get("AbstractText") or "")
-        url = (data.get("AbstractURL") or "").strip()
-        heading = (data.get("Heading") or query).strip()
-        if abstract and url.startswith("http") and _relevance_score(heading, abstract, keywords, subject_name) > 0:
-            sources.append(
+        if r.status_code != 200 or "<rss" not in r.text[:400].lower():
+            return []
+        root = ET.fromstring(r.text)
+        seen_domains: set[str] = set()
+        for item in root.findall(".//item"):
+            title = (item.findtext("title") or "").strip()
+            link = (item.findtext("link") or "").strip()
+            desc = (item.findtext("description") or "").strip()
+            if not link.startswith("http") or not title:
+                continue
+            dom = _domain_of(link)
+            if not dom or any(skip in dom for skip in _SKIP_DOMAINS):
+                continue
+            if dom in seen_domains:
+                continue
+            seen_domains.add(dom)
+            results.append(
                 {
-                    "title": heading[:140],
-                    "source": (data.get("AbstractSource") or "Reference Encyclopedia").strip(),
-                    "url": url,
-                    "snippet": abstract[:950],
+                    "title": title[:140],
+                    "source": dom,
+                    "url": link,
+                    "snippet": unescape(re.sub(r"<[^>]+>", " ", desc)).strip()[:600],
                 }
             )
-    except Exception:
-        return sources
-    return sources
-
-
-def fetch_verified_topic_notes(
-    subject_name: str,
-    topic_title: str,
-    subtopics: Optional[str] = None,
-    class_name: Optional[str] = None,
-    language: str = "en",
-) -> tuple[str, list[dict[str, str]]]:
-    """Gather high-relevance overlapping notes from multiple online sources so AI can verify truth."""
-    cache_key = f"{str(subject_name).strip().lower()}|{str(topic_title).strip().lower()}|{str(language).strip().lower()}"
-    if cache_key in _NOTES_CACHE:
-        return _NOTES_CACHE[cache_key]
-    is_fr = str(language or "").strip().lower() == "fr"
-    primary, candidates, keywords = _extract_search_terms(
-        subject_name, topic_title, subtopics
-    )
-    clean_subject = (subject_name or "").strip()
-    scoped_query = (
-        f"{primary} {clean_subject}".strip() if clean_subject else primary
-    )
-    wiki_query = primary if len(primary.split()) >= 2 else scoped_query
-
-    results: list[dict[str, str]] = []
-    with ThreadPoolExecutor(max_workers=5) as pool:
-        if is_fr:
-            futures = [
-                pool.submit(
-                    _fetch_mediawiki_sources,
-                    "https://fr.wikipedia.org/w/api.php",
-                    "Wikipédia",
-                    "fr.wikipedia.org",
-                    wiki_query,
-                    keywords,
-                    clean_subject,
-                    3,
-                ),
-                pool.submit(
-                    _fetch_mediawiki_sources,
-                    "https://fr.vikidia.org/w/api.php",
-                    "Vikidia (Encyclopédie scolaire)",
-                    "fr.vikidia.org",
-                    primary,
-                    keywords,
-                    clean_subject,
-                    3,
-                ),
-                pool.submit(
-                    _fetch_mediawiki_sources,
-                    "https://fr.wikiversity.org/w/api.php",
-                    "Wikiversité (Cours secondaires)",
-                    "fr.wikiversity.org",
-                    scoped_query,
-                    keywords,
-                    clean_subject,
-                    2,
-                ),
-                pool.submit(
-                    _fetch_mediawiki_sources,
-                    "https://fr.wikibooks.org/w/api.php",
-                    "Wikilivres Pédagogiques",
-                    "fr.wikibooks.org",
-                    scoped_query,
-                    keywords,
-                    clean_subject,
-                    2,
-                ),
-                pool.submit(
-                    _fetch_ddg_instant, primary, keywords, clean_subject
-                ),
-            ]
-        else:
-            futures = [
-                pool.submit(
-                    _fetch_mediawiki_sources,
-                    "https://en.wikipedia.org/w/api.php",
-                    "Wikipedia",
-                    "en.wikipedia.org",
-                    wiki_query,
-                    keywords,
-                    clean_subject,
-                    3,
-                ),
-                pool.submit(
-                    _fetch_mediawiki_sources,
-                    "https://simple.wikipedia.org/w/api.php",
-                    "Simple Wikipedia (School Reference)",
-                    "simple.wikipedia.org",
-                    primary,
-                    keywords,
-                    clean_subject,
-                    3,
-                ),
-                pool.submit(
-                    _fetch_mediawiki_sources,
-                    "https://en.wikiversity.org/w/api.php",
-                    "Wikiversity (Secondary Course)",
-                    "en.wikiversity.org",
-                    scoped_query,
-                    keywords,
-                    clean_subject,
-                    2,
-                ),
-                pool.submit(
-                    _fetch_mediawiki_sources,
-                    "https://en.wikibooks.org/w/api.php",
-                    "Wikibooks Textbook",
-                    "en.wikibooks.org",
-                    scoped_query,
-                    keywords,
-                    clean_subject,
-                    2,
-                ),
-                pool.submit(
-                    _fetch_ddg_instant, primary, keywords, clean_subject
-                ),
-            ]
-        if len(candidates) > 1 and candidates[1].lower() != primary.lower():
-            if is_fr:
-                futures.append(
-                    pool.submit(
-                        _fetch_mediawiki_sources,
-                        "https://fr.wikipedia.org/w/api.php",
-                        "Wikipédia",
-                        "fr.wikipedia.org",
-                        candidates[1],
-                        keywords,
-                        clean_subject,
-                        2,
-                    )
-                )
-            else:
-                futures.append(
-                    pool.submit(
-                        _fetch_mediawiki_sources,
-                        "https://en.wikipedia.org/w/api.php",
-                        "Wikipedia",
-                        "en.wikipedia.org",
-                        candidates[1],
-                        keywords,
-                        clean_subject,
-                        2,
-                    )
-                )
-
-        for fut in futures:
-            try:
-                results.extend(fut.result(timeout=4.0))
-            except Exception:
-                continue
-
-    deduped: list[dict[str, str]] = []
-    seen_urls: set[str] = set()
-    seen_titles: set[str] = set()
-    for item in results:
-        norm_url = item.get("url", "").strip().rstrip("/").lower()
-        norm_title = f"{item.get('source', '').lower()}|{item.get('title', '').lower()[:45]}"
-        if not norm_url or norm_url in seen_urls or norm_title in seen_titles:
-            continue
-        seen_urls.add(norm_url)
-        seen_titles.add(norm_title)
-        deduped.append(item)
-        if len(deduped) >= 5:
-            break
-
-    if len(deduped) < 3:
-        from urllib.parse import quote_plus
-
-        q_text = f"{clean_subject} {primary}".strip() or primary or topic_title
-        q_enc = quote_plus(q_text)
-        if is_fr:
-            extra_links = [
-                {
-                    "title": f"{primary or topic_title} — Wikipédia",
-                    "source": "Wikipédia",
-                    "url": f"https://fr.wikipedia.org/w/index.php?search={q_enc}",
-                    "snippet": f"Consultez les articles encyclopédiques complets et fiches de cours détaillées sur {q_text}.",
-                    "image_url": "",
-                },
-                {
-                    "title": f"{primary or topic_title} — Vikidia",
-                    "source": "Vikidia",
-                    "url": f"https://fr.vikidia.org/w/index.php?search={q_enc}",
-                    "snippet": f"Explications simples, claires et adaptées aux collégiens et lycéens sur {q_text}.",
-                    "image_url": "",
-                },
-                {
-                    "title": f"{primary or topic_title} — Wikilivres",
-                    "source": "Wikilivres",
-                    "url": f"https://fr.wikibooks.org/w/index.php?search={q_enc}",
-                    "snippet": f"Manuels pédagogiques libres, définitions et exercices résolus sur {q_text}.",
-                    "image_url": "",
-                },
-            ]
-        else:
-            extra_links = [
-                {
-                    "title": f"{primary or topic_title} — Wikipedia Search",
-                    "source": "Wikipedia",
-                    "url": f"https://en.wikipedia.org/w/index.php?search={q_enc}",
-                    "snippet": f"Explore full encyclopedia articles and background notes on {q_text}.",
-                    "image_url": "",
-                },
-                {
-                    "title": f"{primary or topic_title} — Khan Academy",
-                    "source": "Khan Academy",
-                    "url": f"https://www.khanacademy.org/search?page_search_query={q_enc}",
-                    "snippet": f"Interactive practice exercises and step-by-step lessons on {q_text}.",
-                    "image_url": "",
-                },
-                {
-                    "title": f"{primary or topic_title} — Wikibooks",
-                    "source": "Wikibooks",
-                    "url": f"https://en.wikibooks.org/w/index.php?search={q_enc}",
-                    "snippet": f"Open textbook chapters and worked examples for {q_text}.",
-                    "image_url": "",
-                },
-            ]
-        for item in extra_links:
-            norm_url = item["url"].lower()
-            if norm_url not in seen_urls:
-                seen_urls.add(norm_url)
-                deduped.append(item)
-            if len(deduped) >= 4:
+            if len(results) >= max_items:
                 break
+    except Exception as exc:
+        logger.debug("Bing RSS search skipped: %s", exc)
+    return results
 
-    header_text = (
-        "Articles et liens de référence vérifiés (citer [Source 1], [Source 2], ... pour sourcer les explications) :"
-        if is_fr
-        else "Verified Online Reference Articles (cite as [Source 1], [Source 2], ... when summarizing facts):"
-    )
-    dossier_lines = [header_text]
-    for i, src in enumerate(deduped, 1):
-        dossier_lines.append(
-            f"[Source {i} — {src['title']} | {src['source']} | {src['url']}]\n{src['snippet']}"
+
+def _fetch_openalex_sources(query: str, max_items: int = 2) -> list[dict[str, str]]:
+    """Fetch verified textbook & academic abstracts from the open OpenAlex API."""
+    results: list[dict[str, str]] = []
+    try:
+        r = httpx.get(
+            "https://api.openalex.org/works",
+            params={
+                "search": query,
+                "per-page": str(max_items + 2),
+                "filter": "has_abstract:true",
+            },
+            headers=_WIKI_HEADERS,
+            timeout=httpx.Timeout(5.0, connect=2.5),
+            follow_redirects=True,
         )
-    result = ("\n".join(dossier_lines), deduped)
-    _NOTES_CACHE[cache_key] = result
-    return result
+        if r.status_code != 200:
+            return []
+        for work in (r.json().get("results") or []):
+            title = str(work.get("title") or "").strip()
+            inv = work.get("abstract_inverted_index") or {}
+            if not title or not isinstance(inv, dict) or not inv:
+                continue
+            words = sorted((pos, wd) for wd, poss in inv.items() for pos in poss)
+            abstract = " ".join(wd for _, wd in words).strip()
+            if len(abstract) < 80:
+                continue
+            prim = work.get("primary_location") or {}
+            src_name = str(((prim.get("source") or {}).get("display_name")) or "OpenAlex Academic").strip()
+            url = str(prim.get("landing_page_url") or work.get("doi") or work.get("id") or "").strip()
+            if not url.startswith("http"):
+                continue
+            results.append(
+                {
+                    "title": f"{title[:110]} · {src_name[:40]}",
+                    "source": src_name[:40],
+                    "url": url,
+                    "snippet": abstract[:1800],
+                }
+            )
+            if len(results) >= max_items:
+                break
+    except Exception as exc:
+        logger.debug("OpenAlex fetch skipped: %s", exc)
+    return results
 
 
-def chunk_source_text(
-    text: str, max_chars: int = 650, overlap: int = 80
-) -> list[str]:
-    """Split an educational reference text into clean, overlapping RAG passages."""
-    clean = re.sub(r"\s+", " ", (text or "").strip())
-    if not clean:
-        return []
-    if len(clean) <= max_chars:
-        return [clean]
-    chunks: list[str] = []
-    start = 0
-    n = len(clean)
-    while start < n:
-        end = min(n, start + max_chars)
-        if end < n:
-            split_at = clean.rfind(". ", start + max_chars // 2, end)
-            if split_at != -1:
-                end = split_at + 1
-        piece = clean[start:end].strip()
-        if piece:
-            chunks.append(piece)
-        if end >= n:
-            break
-        start = max(end - overlap, start + 1)
-    return chunks
+def _enrich_web_page(item: dict[str, str]) -> dict[str, str]:
+    """Download the real educational web page and extract its readable study text."""
+    url = item.get("url", "")
+    if not url or "wikipedia.org" in url or url.lower().endswith(".pdf"):
+        return item
+    try:
+        r = httpx.get(
+            url,
+            headers=_WEB_HEADERS,
+            timeout=httpx.Timeout(4.0, connect=2.0),
+            follow_redirects=True,
+        )
+        ctype = (r.headers.get("content-type") or "").lower()
+        if r.status_code == 200 and "html" in ctype and len(r.text) > 500:
+            extracted = _strip_html_to_text(r.text[:160000])
+            if len(extracted) > len(item.get("snippet", "")) + 100:
+                enriched = dict(item)
+                enriched["snippet"] = extracted[:2400]
+                return enriched
+    except Exception:
+        pass
+    return item
 
 
-def build_video_and_simulation_links(
+def research_topic_online(
+    *,
     subject_name: str,
     topic_title: str,
-    learning_style: Optional[str] = None,
+    class_name: str = "",
     subtopics: Optional[str] = None,
-) -> list[dict[str, str]]:
-    """Retained for signature compatibility; videos/simulations are generated directly by Kivora AI."""
-    return []
+    is_fr: bool = False,
+) -> tuple[str, list[dict[str, str]]]:
+    """
+    Search multiple independent online sources in parallel and return:
+      1. A structured research dossier (text extracted from real online pages,
+         labeled [Source 1], [Source 2], ...) to ground Gemini's synthesis.
+      2. A clean list of clickable source dicts ({title, source, url}) for the UI.
+    """
+    clean_topic = clean_topic_for_search(topic_title)
+    clean_subj = (subject_name or "").strip()
+    lang = "fr" if is_fr else "en"
+    cache_key = f"{lang}|{clean_subj.lower()}|{clean_topic.lower()}"
+    if cache_key in _CACHE:
+        return _CACHE[cache_key]
+
+    board_short = (
+        ("Baccalauréat" if any(k in class_name.lower() for k in ("tle", "terminale")) else "Probatoire" if "1" in class_name else "BEPC")
+        if is_fr
+        else ("GCE A-Level" if any(k in class_name.lower() for k in ("sixth", "a-level")) else "GCE O-Level")
+    )
+
+    keywords = _topic_keywords(clean_topic, clean_subj)
+    wiki_query = clean_topic if len(clean_topic.split()) >= 2 else f"{clean_topic} {clean_subj}".strip()
+    web_notes_query = (
+        f"{clean_topic} {clean_subj} cours résumé"
+        if is_fr
+        else f"{clean_topic} {clean_subj} revision notes"
+    )
+    web_alt_query = (
+        f"{clean_topic} {clean_subj} définition exemples"
+        if is_fr
+        else f"{clean_topic} {clean_subj} textbook explanation"
+    )
+
+    raw_sources: list[dict[str, str]] = []
+    web_candidates: list[dict[str, str]] = []
+
+    with ThreadPoolExecutor(max_workers=7) as pool:
+        f_wiki = pool.submit(_fetch_mediawiki_full, lang, "wikipedia", "Wikipédia" if is_fr else "Wikipedia", wiki_query, 3600)
+        f_simple = pool.submit(_fetch_mediawiki_full, "simple", "wikipedia", "Simple Wikipedia", f"{clean_topic} {clean_subj}", 2200) if not is_fr else None
+        f_books = pool.submit(_fetch_mediawiki_full, lang, "wikibooks", "Wikilivres" if is_fr else "Wikibooks", wiki_query, 2400)
+        f_vers = pool.submit(_fetch_mediawiki_full, lang, "wikiversity", "Wikiversité" if is_fr else "Wikiversity", wiki_query, 2400)
+        f_oa = pool.submit(_fetch_openalex_sources, f"{clean_topic} {clean_subj}".strip(), 2)
+        f_web = pool.submit(_fetch_bing_rss_results, web_notes_query, 8)
+        f_alt = pool.submit(_fetch_bing_rss_results, web_alt_query, 8)
+
+        direct_futs = [f for f in (f_wiki, f_simple, f_books, f_vers, f_oa) if f is not None]
+        for fut in direct_futs:
+            try:
+                for item in fut.result(timeout=8.5):
+                    if _is_relevant(item.get("title", ""), item.get("snippet", ""), keywords):
+                        raw_sources.append(item)
+            except Exception:
+                pass
+        for fut in (f_web, f_alt):
+            try:
+                for item in fut.result(timeout=8.5):
+                    if _is_relevant(item.get("title", ""), item.get("snippet", ""), keywords):
+                        web_candidates.append(item)
+            except Exception:
+                pass
+
+    # Filter distinct non-wiki web candidates and fetch their real page content in parallel
+    seen_domains = {_domain_of(s["url"]) for s in raw_sources}
+    to_fetch: list[dict[str, str]] = []
+    for cand in web_candidates:
+        dom = _domain_of(cand["url"])
+        if dom and dom not in seen_domains:
+            seen_domains.add(dom)
+            to_fetch.append(cand)
+        if len(to_fetch) >= 3:
+            break
+
+    if to_fetch:
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            futs = [pool.submit(_enrich_web_page, c) for c in to_fetch]
+            for fut in as_completed(futs, timeout=6.0):
+                try:
+                    raw_sources.append(fut.result())
+                except Exception:
+                    pass
+
+    # Keep up to 6 diverse high-signal sources with real extracted text
+    final_sources: list[dict[str, str]] = []
+    seen_urls: set[str] = set()
+    for s in raw_sources:
+        u = s.get("url", "").strip()
+        if not u or u in seen_urls:
+            continue
+        seen_urls.add(u)
+        final_sources.append(s)
+        if len(final_sources) >= 6:
+            break
+
+    # Build the grounded dossier passed to Gemini
+    dossier_parts: list[str] = []
+    ui_sources: list[dict[str, str]] = []
+    for idx, src in enumerate(final_sources, start=1):
+        title = src.get("title") or clean_topic
+        publisher = src.get("source") or _domain_of(src.get("url", "")) or "Web"
+        url = src.get("url", "")
+        snippet = (src.get("snippet") or "").strip()
+        dossier_parts.append(
+            f"[Source {idx}] {title} ({publisher})\nURL: {url}\nEXTRACTED ONLINE CONTENT:\n{snippet}\n"
+        )
+        ui_sources.append(
+            {
+                "title": f"[Source {idx}] {title}",
+                "source": publisher,
+                "url": url,
+            }
+        )
+
+    # Append direct Google Past Questions & YouTube video search links for student verification
+    q_past = quote_plus(f"Cameroon {board_short} {clean_subj} {clean_topic} past questions 2020 2021 2022 2023 2024 2025")
+    q_yt = quote_plus(f"{clean_subj} {clean_topic} {board_short} explanation")
+    ui_sources.append(
+        {
+            "title": (
+                f"Sujets officiels {board_short} (2020–2026) : {clean_topic} · Google"
+                if is_fr
+                else f"Cameroon {board_short} Past Questions (2020–2026): {clean_topic} · Google"
+            ),
+            "source": "Google",
+            "url": f"https://www.google.com/search?q={q_past}",
+        }
+    )
+    ui_sources.append(
+        {
+            "title": (
+                f"Explications vidéo : {clean_topic} · YouTube"
+                if is_fr
+                else f"Video Explanations: {clean_topic} · YouTube"
+            ),
+            "source": "YouTube",
+            "url": f"https://www.youtube.com/results?search_query={q_yt}",
+        }
+    )
+
+    dossier = "\n---\n".join(dossier_parts)
+    result = (dossier, ui_sources)
+    if len(_CACHE) > 200:
+        _CACHE.clear()
+    _CACHE[cache_key] = result
+    return result

@@ -268,11 +268,25 @@ def test_ai_safety_and_summary_and_quiz(env, monkeypatch):
     assert safe.status_code == 200
     assert safe.json()["safety_flagged"] is True
 
-    # Mock Gemini for summary + quiz
+    # Mock multi-source web research + Gemini for deterministic unit test
+    monkeypatch.setattr(
+        ai_router,
+        "research_topic_online",
+        lambda **kw: (
+            "[Source 1] Public finance (Wikipedia)\nURL: https://en.wikipedia.org/wiki/Public_finance\nEXTRACTED ONLINE CONTENT:\nPublic finance studies government revenue and expenditure.\n"
+            "---\n[Source 2] Public Finance Notes (economicshelp.org)\nURL: https://www.economicshelp.org/public-finance/\nEXTRACTED ONLINE CONTENT:\nDirect and indirect taxation principles.",
+            [
+                {"title": "[Source 1] Public finance · Wikipedia", "source": "Wikipedia", "url": "https://en.wikipedia.org/wiki/Public_finance"},
+                {"title": "[Source 2] Public Finance Notes", "source": "economicshelp.org", "url": "https://www.economicshelp.org/public-finance/"},
+                {"title": "Cameroon GCE A-Level Past Questions (2020–2026) · Google", "source": "Google", "url": "https://www.google.com/search?q=Cameroon+GCE+Public+Finance"},
+                {"title": "Video Explanations · YouTube", "source": "YouTube", "url": "https://www.youtube.com/results?search_query=Public+Finance"},
+            ],
+        ),
+    )
     monkeypatch.setattr(
         ai_router,
         "_call_gemini",
-        lambda *a, **kw: ("## 1. Syllabus Objectives\nComplete GCE notes.\n## 7. Past GCE Question (2023)", "gemini-flash-lite-latest"),
+        lambda *a, **kw: ("## 1. Syllabus Objectives\nSynthesized from [Source 1] and [Source 2].\n## 7. Practice Question", "gemini-flash-lite-latest"),
     )
     summ = client.post(
         "/ai/summarize",

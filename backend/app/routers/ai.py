@@ -51,6 +51,7 @@ from app.schemas import (
 )
 from app.services import curriculum_container as cc
 from app.services.auth_service import get_current_user
+from app.services.web_research import research_topic_online
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/ai", tags=["ai_tutor"])
@@ -373,12 +374,32 @@ def ask_tutor(
     history_block = ("\nPrevious conversation:\n" + "\n".join(history_lines) + "\n\n") if history_lines else ""
 
     ctx_line = f"Subject: {topic['subject_name']} | Topic: {topic['topic_title']}\n" if (payload.progression_id or payload.topic_title) else ""
-    user_prompt = f"{ctx_line}{history_block}Student question: {payload.question}"
+
+    online_dossier = ""
+    online_sources: list[dict[str, str]] = []
+    if payload.progression_id or payload.topic_title:
+        try:
+            online_dossier, online_sources = research_topic_online(
+                subject_name=str(topic.get("subject_name") or ""),
+                topic_title=str(topic.get("topic_title") or payload.question[:80]),
+                class_name=profile.class_name or "",
+                subtopics=str(topic.get("subtopics") or ""),
+                is_fr=is_fr,
+            )
+        except Exception:
+            pass
+
+    source_block = (
+        f"\nRETRIEVED ONLINE SOURCES (ground your explanation in these sources and cite them as [Source 1], [Source 2], etc.; do not fabricate facts):\n{online_dossier[:7000]}\n\n"
+        if online_dossier
+        else ""
+    )
+    user_prompt = f"{ctx_line}{source_block}{history_block}Student question: {payload.question}"
 
     answer, model = _call_gemini(
         [{"text": user_prompt}],
         system_instruction=sys_inst,
-        temperature=0.45,
+        temperature=0.35,
         max_output_tokens=2400,
     )
     _save_interaction(
@@ -393,6 +414,7 @@ def ask_tutor(
         interaction_type="chat",
         content=answer,
         model_used=model,
+        sources=online_sources[:4],
         tutor_mode=payload.tutor_mode,
     )
 
@@ -456,7 +478,7 @@ def summarize_topic(
     current_user: dict = Depends(get_current_user),
     db: Any = Depends(get_db),
 ) -> AiResponseOut:
-    """Generate complete textbook-grade Cameroon GCE / BAC chapter notes + 2020-Present past exam question."""
+    """Search multiple real online sources and compile cited GCE / BAC study notes."""
     uid = int(current_user["id"])
     profile = _fetch_profile(db, uid)
     is_fr = _is_fr_request(x_app_language, profile.subsystem_id)
@@ -467,57 +489,79 @@ def summarize_topic(
     class_name = str(profile.class_name or topic.get("class_name") or "Secondary School")
     board_full, board_short = _exam_board_info(class_name, is_fr)
 
+    # 1. Live multi-source web retrieval (Wikipedia, Wikibooks, Wikiversity, educational web pages)
+    online_dossier, researched_sources = research_topic_online(
+        subject_name=subject,
+        topic_title=title,
+        class_name=class_name,
+        subtopics=subtopics,
+        is_fr=is_fr,
+    )
+    sources = researched_sources if researched_sources else _build_reference_links(subject, title, class_name, is_fr)
+
     if is_fr:
         sys_inst = (
-            f"Tu es Inspecteur Pédagogique National et auteur principal de manuels scolaires au Cameroun ({board_full}, MINESEC/OBC). "
-            "Rédige un COURS COMPLET de niveau manuel scolaire officiel, jamais un résumé superficiel. "
-            "Développe chaque notion avec définitions rigoureuses, théorèmes/formules, démonstrations, exemples résolus détaillés, "
-            "contexte camerounais réel, erreurs fréquentes à l'examen, et termine OBLIGATOIREMENT par un sujet d'examen officiel (2020–2025) avec son barème et corrigé complet."
+            f"Tu es rédacteur pédagogique officiel pour le Cameroun ({board_full}, MINESEC/OBC). "
+            "RÈGLE STRICTE : N'INVENTE PAS le cours de mémoire. Compile, organise et synthétise un COURS COMPLET "
+            "en t'appuyant DIRECTEMENT sur les sources en ligne récupérées ci-dessous ([Source 1], [Source 2], ...). "
+            "Cite explicitement les sources dans chaque section ([Source 1], [Source 2]) afin que l'élève sache d'où vient chaque information. "
+            "N'invente jamais de fausses références, fausses citations ou faux numéros de page. "
+            "Pour la question d'examen (Section 7), si un vrai sujet officiel (2020–2025) figure dans les sources récupérées, utilise-le ; "
+            "sinon, étiquette clairement l'exercice comme « Sujet d'entraînement type " + board_short + " (basé sur les sources consultées) » et renvoie l'élève vers le lien Google des annales officielles ci-dessous."
         )
-        prompt = f"""Rédige un cours COMPLET et détaillé (niveau manuel officiel {board_full}) pour la classe de **{class_name}**.
+        prompt = f"""Compile un cours COMPLET et structuré ({board_full}) pour la classe de **{class_name}** à partir des sources en ligne ci-dessous.
 Matière : **{subject}**
 Chapitre / Leçon : **{title}**
 {f'Sous-thèmes du programme : {subtopics}' if subtopics else ''}
 
-Structure OBLIGATOIRE :
+=== SOURCES EN LIGNE RÉCUPÉRÉES (DIFFÉRENTS SITES) ===
+{online_dossier[:12000] if online_dossier else "(Aucune page directe n'a pu être extraite ; explique clairement ce qui est connu avec certitude et invite l'élève à consulter les liens de recherche ci-dessous.)"}
+=== FIN DES SOURCES ===
+
+Structure OBLIGATOIRE (avec citations [Source 1], [Source 2], ... dans le texte) :
 ## 1. Objectifs pédagogiques & Place dans le programme ({board_short})
-## 2. Définitions fondamentales & Concepts clés (complets et rigoureux)
-## 3. Développement détaillé du cours (lois, mécanismes, formules, propriétés, tableaux comparatifs en Markdown)
+## 2. Définitions fondamentales & Concepts clés (tirés des sources consultées)
+## 3. Développement détaillé du cours (synthèse multi-sources, formules, tableaux comparatifs en Markdown, citations [Source X])
 ## 4. Exemples résolus étape par étape & Applications au Cameroun
-## 5. Pièges classiques & Conseils du correcteur ({board_short})
+## 5. Pièges classiques & Conseils d'examen ({board_short})
 ## 6. Fiche de révision rapide (l'essentiel à mémoriser)
-## 7. Sujet d'examen {board_short} (Session entre 2020 et 2025) & Corrigé détaillé avec barème (sur 20 ou points officiels)
+## 7. Question type {board_short} (2020–2025 / Entraînement officiel) & Corrigé avec barème détaillé
 """
     else:
         sys_inst = (
-            f"You are a Chief Examiner for the Cameroon GCE Board and Senior Textbook Author ({board_full}). "
-            "Write COMPLETE, publication-grade textbook study notes—never a short outline or superficial summary. "
-            "Cover every syllabus objective deeply with formal definitions, laws/formulas, derivations, step-by-step worked examples, "
-            "Cameroon real-world applications, examiner pitfalls, and ALWAYS finish with an authentic 2020–2025 Cameroon GCE past exam question + full official marking scheme."
+            f"You are an official Educational Research Compiler for Cameroon ({board_full}). "
+            "STRICT RULE: DO NOT make up notes from memory. Compile, synthesize, and organize COMPLETE textbook-standard study notes "
+            "DIRECTLY from the real online sources retrieved below ([Source 1], [Source 2], [Source 3], ...). "
+            "Cite the retrieved sources inline ([Source 1], [Source 2]) in every section so the student can verify every point against the real links below. "
+            "Never fabricate URLs, textbook page numbers, or fake quotes. "
+            "For Section 7 (Exam Question), if an authentic 2020–2025 past question appears in the retrieved sources, present it verbatim with its source; "
+            f"otherwise clearly label it as a '{board_short}-Standard Practice Question (based on the retrieved online notes)' and remind the student to check the real Google Past Questions (2020–2026) link below."
         )
-        prompt = f"""Write COMPLETE, textbook-standard study notes ({board_full}) for **{class_name}**.
+        prompt = f"""Compile COMPLETE, well-structured study notes ({board_full}) for **{class_name}** strictly synthesized from the multiple online sources retrieved below.
 Subject: **{subject}**
 Chapter / Topic: **{title}**
 {f'Official syllabus subtopics: {subtopics}' if subtopics else ''}
 
-MANDATORY STRUCTURE:
-## 1. Syllabus Objectives & Exam Weighting ({board_short})
-## 2. Core Definitions & Foundational Concepts (precise, exam-ready terminology)
-## 3. In-Depth Textbook Explanations (principles, mechanisms, equations, labelled Markdown tables, pros/cons, and causes/effects)
+=== RETRIEVED ONLINE SOURCES (MULTIPLE WEBSITES) ===
+{online_dossier[:12000] if online_dossier else "(No direct web extract could be fetched right now; provide only verified core syllabus facts and direct the student to the Google/Wikipedia/YouTube links below.)"}
+=== END OF RETRIEVED SOURCES ===
+
+MANDATORY STRUCTURE (include inline citations like [Source 1], [Source 2] throughout):
+## 1. Syllabus Objectives & Exam Focus ({board_short})
+## 2. Core Definitions & Foundational Concepts (from retrieved sources)
+## 3. In-Depth Multi-Source Study Notes (principles, formulas, mechanisms, Markdown comparison tables, citing [Source 1], [Source 2], ...)
 ## 4. Step-by-Step Worked Examples & Cameroon Context Applications
-## 5. Common Student Mistakes & Chief Examiner Tips
-## 6. Quick Revision Sheet (key formulas, dates, terms to memorize)
-## 7. Past {board_short} Examination Question (Year between 2020 and 2025) & Full Official Marking Scheme
-(Include Paper number, Year between 2020 and 2025, full multi-part question with mark allocation e.g. [4+6+10 = 20 marks], followed by a complete model answer showing how every mark is earned.)
+## 5. Common Student Mistakes & Examiner Tips
+## 6. Quick Revision Sheet (key terms & formulas to memorize)
+## 7. {board_short} Exam Practice Question (2020–2025 Style) & Full Marking Scheme
 """
 
     content, model = _call_gemini(
         [{"text": prompt}],
         system_instruction=sys_inst,
-        temperature=0.35,
+        temperature=0.25,
         max_output_tokens=8192,
     )
-    sources = _build_reference_links(subject, title, class_name, is_fr)
     sim = _build_simulation(title, subject, is_fr)
 
     _save_interaction(
